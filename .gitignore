@@ -43,7 +43,7 @@ _bak_*/**
 /tests/benchdata/*/fake/
 /tests/benchdata/*/manifest.json
 
-# cargo-wix ÔÚ²Ö¿â¸ùÊä³öµÄÁÙÊ± wxs(Ã¿¹¹½¨¸²¸Ç),²»Èë¿â
+# cargo-wix ï¿½Ú²Ö¿ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½Ê± wxs(Ã¿ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½),ï¿½ï¿½ï¿½ï¿½ï¿½
 /ETest-*.wxs
 /findany-*.wxs
 
@@ -54,3 +54,7 @@ _bak_*/**
 /_resume*.json
 /_resume_retry_done.txt
 /_bad_files.txt
+
+# è¿è¡Œäº§ç‰©æ‰¹æ¬¡ç›®å½•ï¼ˆHH-MM-SS å½¢æ€ï¼‰ä¸ä¸´æ—¶æ¢é’ˆæ–‡ä»¶ï¼Œä¸å…¥åº“
+/20??-??-??_??-??-??/
+/_ai_*.txt

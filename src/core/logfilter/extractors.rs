@@ -264,6 +264,84 @@ fn oa3_item(items: &[Value]) -> Option<Value> {
     items.iter().find(|it| it.get("app_tag").and_then(|v| v.as_str()) == Some("OA3")).cloned()
 }
 
+/// `"2026-12-15 08:49:53.646"` / `"2026-12-15T08:49:53.646"` → (secs, ms)
+/// 不引 chrono：日志时间戳固定 `YYYY-MM-DD[ T]HH:MM:SS[.fff]`，手算即可（含闰年规则）。
+fn parse_stamp_ms(s: &str) -> Option<i64> {
+    let s = s.trim();
+    if s.len() < 19 {
+        return None;
+    }
+    let num = |a: usize, b: usize| s.get(a..b).and_then(|v| v.parse::<i64>().ok());
+    let (y, mo, d) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
+    let (h, mi, se) = (num(11, 13)?, num(14, 16)?, num(17, 19)?);
+    let frac_ms = s.get(20..).and_then(|f| {
+        let digits: String = f.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            Some(0)
+        } else {
+            let mut v: i64 = digits.chars().take(3).collect::<String>().parse().unwrap_or(0);
+            // 不足 3 位补齐（.5 → 500ms）
+            for _ in digits.len()..3 {
+                v *= 10;
+            }
+            Some(v)
+        }
+    }).unwrap_or(0);
+    // 公历日 → 1970-01-01 起的天数（Howard Hinnant 算法）
+    let y2 = if mo <= 2 { y - 1 } else { y };
+    let era = if y2 >= 0 { y2 } else { y2 - 399 } / 400;
+    let yoe = y2 - era * 400;
+    let mp = (mo + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some(((days * 24 + h) * 3600 + mi * 60 + se) * 1000 + frac_ms)
+}
+
+/// 日志里没有 `app_tag="OA3"` 条目时的**回退汇总项**。
+///
+/// 真实 OA3 日志里有一部分机器（注入未成功那几台）根本不写 OA3 条目，
+/// 旧逻辑直接 `item = Null` → `JSON状态 / JSON res_value / json_runtime_secs / oa3_log_path`
+/// 全空，看起来就像「完整日志缺 OA3 测试项和解析」。这里按业主口径用 `opts` 合成一条：
+///   state      ← opts.is_success
+///   res_value  ← opts.current_test_item_res（空则 "OA3 PASS/FAIL"）
+///   value      ← 日志文件名（同 oa3_log_path 语义）
+///   runtime    ← inject_start_at/inject_end_at（或 opts.start_at/end_at）
+pub fn oa3_summary_item(payload: &Value, log_file: &str, inject_start: &str, inject_end: &str) -> Value {
+    let opts = payload.get("opts").unwrap_or(payload);
+    let ok = opts.get("is_success").and_then(|v| v.as_bool()).unwrap_or(true);
+    let cur_res = jstr(opts, "current_test_item_res");
+    let cur_item = jstr(opts, "current_test_item");
+    // 结果值只取**原值**（日志 opts.current_test_item_res）；取不到就留空，不编造 ——
+    // 业主口径 2026-12-16：OA3 测试项的结果值必须来自日志原值。
+    let res_value = cur_res;
+    // 耗时：优先 inject 块起止（日志里真实注入窗口），其次记录 start_at/end_at
+    let (a, b) = if !inject_start.is_empty() && !inject_end.is_empty() {
+        (inject_start.to_string(), inject_end.to_string())
+    } else {
+        (jstr(opts, "start_at"), jstr(opts, "end_at"))
+    };
+    let (secs, nanos) = match (parse_stamp_ms(&a), parse_stamp_ms(&b)) {
+        (Some(x), Some(y)) if y >= x => {
+            let ms = y - x;
+            (ms / 1000, (ms % 1000) * 1_000_000)
+        }
+        _ => (0, 0),
+    };
+    serde_json::json!({
+        "app_tag": "OA3",
+        "state": if ok { "Pass" } else { "Fail" },
+        "value": log_file,
+        "res_value": res_value,
+        "err_count": 0,
+        "ok_count": 0,
+        "runtime": { "secs": secs, "nanos": nanos },
+        // 合成标记：审计时一眼能看出这条不是日志原文写的
+        "synthesized": true,
+        "current_test_item": cur_item,
+    })
+}
+
 /// etest(OA3)：完整 OA3 字段（对照 doc/etest-log/OA3-字段清单.md）。
 ///
 /// 性能：不再 `re_hash().captures_iter(text)` 把全文 `<HardwareHash>` 全收 Vec
@@ -274,8 +352,8 @@ fn oa3_item(items: &[Value]) -> Option<Value> {
 pub fn extract_etest_oa3(path: &str, text: &str) -> Fields {
     let mut f = base_fields(path, text);
     let (start_at, end_at, block_count) = inject_block(text);
-    set(&mut f, "inject_start_at", start_at);
-    set(&mut f, "inject_end_at", end_at);
+    set(&mut f, "inject_start_at", start_at.clone());
+    set(&mut f, "inject_end_at", end_at.clone());
     set(&mut f, "oa3_block_count", block_count.to_string());
 
     // 第一个 hash（全文可能多个，OA3 取第 1 次与 ps1 一致）。
@@ -305,7 +383,11 @@ pub fn extract_etest_oa3(path: &str, text: &str) -> Fields {
 
     let payload = tail_json(text);
     let items = data_items(&payload);
-    let item = oa3_item(&items).unwrap_or(Value::Null);
+    // 有 OA3 条目就用原文；没有就按 opts 合成（真实日志里部分机器不写这条）
+    let item = match oa3_item(&items) {
+        Some(v) => v,
+        None => oa3_summary_item(&payload, &file_name(path), &start_at, &end_at),
+    };
     let rt = item.get("runtime").cloned().unwrap_or(Value::Null);
 
     set(&mut f, "has_oa3", if !first_hash.is_empty() || !item.is_null() { "True" } else { "False" });
@@ -334,13 +416,8 @@ pub fn extract_etest_oa3(path: &str, text: &str) -> Fields {
     set(&mut f, "hardware_hash_len", hlen.to_string());
     set(&mut f, "hardware_hash_sha256", if first_hash.is_empty() { String::new() } else { hash_sha256(&first_hash) });
     set(&mut f, "hardware_hash_head", first_hash.chars().take(16).collect::<String>());
-    set(&mut f, "json_state", item.get("state").map(value_to_string).unwrap_or_default());
-    set(&mut f, "json_res_value", item.get("res_value").map(value_to_string).unwrap_or_default());
-    set(&mut f, "json_err_count", item.get("err_count").map(value_to_string).unwrap_or_default());
-    set(&mut f, "json_ok_count", item.get("ok_count").map(value_to_string).unwrap_or_default());
-    set(&mut f, "json_runtime_secs", rt.get("secs").map(value_to_string).unwrap_or_default());
-    set(&mut f, "json_runtime_nanos", rt.get("nanos").map(value_to_string).unwrap_or_default());
-    set(&mut f, "oa3_log_path", item.get("value").map(value_to_string).unwrap_or_default());
+    // 合成标记 + 供回传使用的结构化数据（CLI 侧据此组 details.apps / 耗时）
+    emit_oa3_json_fields(&mut f, &items, &item);
 
     map_app_tags(&mut f, &items);
     let pk = f.get("product_key").map(value_to_string).unwrap_or_default();
@@ -383,9 +460,36 @@ fn value_to_string(v: &Value) -> String {
 pub fn extract_generic(path: &str, text: &str) -> Fields {
     let mut f = base_fields(path, text);
     set(&mut f, "has_oa3", "False");
-    let items = data_items(&tail_json(text));
+    let payload = tail_json(text);
+    let items = data_items(&payload);
     map_app_tags(&mut f, &items);
+    // 与 OA3 提取器一致：即便没有 `app_tag="OA3"` 条目，也要给出 OA3 汇总项与耗时/明细，
+    // 否则回传侧拿不到「OA3 测试项 + 解析」（业主口径：完整日志不能缺这一段）。
+    let item = oa3_item(&items).unwrap_or_else(|| oa3_summary_item(&payload, &file_name(path), "", ""));
+    emit_oa3_json_fields(&mut f, &items, &item);
     f
+}
+
+/// 把 OA3 条目 + 明细写进字段表（两个提取器共用，字段名与回传 CLI 约定一致）。
+fn emit_oa3_json_fields(f: &mut Fields, items: &[Value], item: &Value) {
+    let rt = item.get("runtime").cloned().unwrap_or(Value::Null);
+    set(f, "json_state", item.get("state").map(value_to_string).unwrap_or_default());
+    set(f, "json_res_value", item.get("res_value").map(value_to_string).unwrap_or_default());
+    set(f, "json_err_count", item.get("err_count").map(value_to_string).unwrap_or_default());
+    set(f, "json_ok_count", item.get("ok_count").map(value_to_string).unwrap_or_default());
+    set(f, "json_runtime_secs", rt.get("secs").map(value_to_string).unwrap_or_default());
+    set(f, "json_runtime_nanos", rt.get("nanos").map(value_to_string).unwrap_or_default());
+    set(f, "oa3_log_path", item.get("value").map(value_to_string).unwrap_or_default());
+    set(
+        f,
+        "json_synthesized",
+        if item.get("synthesized").and_then(|v| v.as_bool()).unwrap_or(false) { "True" } else { "False" },
+    );
+    let dur_ms = rt.get("secs").and_then(|v| v.as_i64()).unwrap_or(0) * 1000
+        + rt.get("nanos").and_then(|v| v.as_i64()).unwrap_or(0) / 1_000_000;
+    set(f, "duration_ms", dur_ms.to_string());
+    set(f, "apps_json", serde_json::to_string(items).unwrap_or_default());
+    set(f, "oa3_item_json", serde_json::to_string(item).unwrap_or_default());
 }
 
 // ---------- 海格旧测试 2/3（移植 heg-admin-log from_heg2/from_heg3） ----------

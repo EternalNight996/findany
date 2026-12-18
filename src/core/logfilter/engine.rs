@@ -5,7 +5,7 @@
 use super::extractors::{extract, read_text};
 use super::report;
 use super::types::{file_name, LogType};
-use super::uploader::{resolve_cli, run_upload, UploadProfile, ST_CONFLICT, ST_DRY_RUN, ST_FAIL, ST_OK};
+use super::uploader::{run_upload, UploadProfile, ST_CONFLICT, ST_DRY_RUN, ST_EXISTS, ST_FAIL, ST_OK};
 use crate::core::scanner::{pathdiff, walk_files_filtered};
 use rayon::prelude::*;
 use serde_json::{Map, Value};
@@ -36,6 +36,8 @@ pub struct FilterRunCfg {
     pub upload_types: Vec<String>,
     pub dry_run: bool,
     pub profile: UploadProfile,
+    /// 多选回传目标：每个目标一份画像（同一台依次发给每个目标）
+    pub profiles: Vec<UploadProfile>,
     /// 用于 CLI 默认路径解析；空=程序目录
     pub app_dir: String,
     /// 界面实时渲染间隔（毫秒）：每满这么久推一批给表格
@@ -94,6 +96,7 @@ impl Default for FilterRunCfg {
             upload_types: vec![LogType::EtestOa3.as_str().into()],
             dry_run: true,
             profile: UploadProfile::default(),
+            profiles: Vec::new(),
             app_dir: String::new(),
             ui_refresh_ms: 200,
             name_filter: String::new(),
@@ -208,6 +211,14 @@ fn sval(v: Option<&Value>) -> String {
         Some(Value::Null) | None => String::new(),
         Some(other) => other.to_string(),
     }
+}
+
+/// 服务端记录创建时间是否「早于本次运行」（>2 分钟算旧记录）：
+/// 是 → 本次上传是幂等命中已有记录，不是新增。
+pub(crate) fn upload_ts_is_old(ts: &str) -> bool {
+    chrono::DateTime::parse_from_rfc3339(ts)
+        .map(|t| t.with_timezone(&chrono::Utc) < chrono::Utc::now() - chrono::Duration::seconds(120))
+        .unwrap_or(false)
 }
 
 /// 提取单个文件（对齐 Python _extract_one）。
@@ -828,18 +839,45 @@ pub fn run_filter_one(
 
     // ---------- 回传（SOP：逐台串行，一次一台） ----------
     if cfg.upload_enabled && !cancel.load(Ordering::SeqCst) {
-        let cli = resolve_cli(&cfg.profile.cli_path, &cfg.app_dir);
-        let mut profile = cfg.profile.clone();
-        profile.cli_path = cli.clone();
-        if cli.is_empty() {
-            s.upload_note = "回传 CLI 未配置（intunehelper_cli.exe）".into();
-            log("err", "回传已启用但找不到 CLI（intunehelper_cli.exe），请在配置中选择");
+        // 多选目标：每个目标一份画像，同一台依次发给每个目标（同步回传）
+        let all_profiles: Vec<UploadProfile> = if cfg.profiles.is_empty() {
+            vec![cfg.profile.clone()]
+        } else {
+            cfg.profiles.clone()
+        };
+        let mut usable: Vec<UploadProfile> = Vec::new();
+        for p in all_profiles {
+            let label = if p.target_label.is_empty() { "回传目标".to_string() } else { p.target_label.clone() };
+            if p.cli_path.is_empty() || !std::path::Path::new(&p.cli_path).is_file() {
+                let miss = format!("{label} 回传程序不存在");
+                s.upload_note = if s.upload_note.is_empty() {
+                    miss
+                } else {
+                    format!("{}；{}", s.upload_note, miss)
+                };
+                log(
+                    "err",
+                    &format!(
+                        "{label}：回传程序不存在（{}），本目标跳过",
+                        if p.cli_path.is_empty() { "未配置" } else { &p.cli_path }
+                    ),
+                );
+            } else {
+                usable.push(p);
+            }
+        }
+        if usable.is_empty() {
+            s.upload_note = "回传程序不存在（没有可用目标）".into();
+            log(
+                "err",
+                "回传已启用但没有可用的回传程序：把 intunehelper_cli.exe / shj-oa3-upload.exe 放到程序目录（与 findany.exe 同级）后重试",
+            );
         } else {
             log(
                 "info",
                 &format!(
-                    "回传 CLI：{}{}  回传类型：{}",
-                    cli,
+                    "回传目标：{}{}  回传类型：{}",
+                    usable.iter().map(|p| p.target_label.clone()).collect::<Vec<_>>().join(" + "),
                     if cfg.dry_run { "  [dry-run]" } else { "" },
                     cfg.upload_types.join(",")
                 ),
@@ -868,30 +906,102 @@ pub fn run_filter_one(
                 if cancel.load(Ordering::SeqCst) {
                     break;
                 }
-                let fields = items[*idx].get("fields").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+                let mut fields = items[*idx].get("fields").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+                // 原始 .log 随记录一起上传：payload.log_file = 文件名，--log-dir = 该文件所在目录
+                let abs = sval(items[*idx].get("abs_path"));
+                if !abs.is_empty() {
+                    if fields.get("log_file").and_then(|v| v.as_str()).map(|s| s.trim().is_empty()).unwrap_or(true) {
+                        fields.insert("log_file".into(), Value::String(file_name(&abs)));
+                    }
+                    if fields.get("log_dir").and_then(|v| v.as_str()).map(|s| s.trim().is_empty()).unwrap_or(true) {
+                        if let Some(parent) = std::path::Path::new(&abs).parent() {
+                            fields.insert("log_dir".into(), Value::String(parent.to_string_lossy().to_string()));
+                        }
+                    }
+                }
                 // cancel 透传到 default_runner：点停止时单次回传也能在 20ms 内中断子进程，
                 // 否则 1万回传 + 默认 60s 超时 = 卡住几分钟。
-                let res = run_upload(&profile, &fields, cfg.dry_run, &|lvl, msg| log(lvl, msg), Some(cancel));
+                // 多个目标依次发同一台：任一失败即整体失败，错误里带目标名
+                let mut parts: Vec<(String, crate::core::logfilter::uploader::UploadResult)> = Vec::new();
+                for p in &usable {
+                    let r = run_upload(p, &fields, cfg.dry_run, &|lvl, msg| log(lvl, msg), Some(cancel));
+                    parts.push((p.target_label.clone(), r));
+                    if cancel.load(Ordering::SeqCst) {
+                        break;
+                    }
+                }
+                let res = crate::core::logfilter::uploader::merge_results(&parts);
+                // 服务端对同一台是「幂等去重」：200 返回的是**已有记录**，不是本次新增。
+                // 查该记录创建时间：早于本次运行 → 标「已存在记录」，并在明细里说清（否则用户以为传了新数据）。
+                let mut existed_note: Option<String> = None;
+                if res.status == ST_OK && res.resp_status == "accepted" {
+                    let shj_profile = usable.iter().find(|p| p.target_label == "SHJ服务器");
+                    if let (Some(p), Some((_, r))) = (
+                        shj_profile,
+                        parts.iter().find(|(lbl, _)| lbl == "SHJ服务器"),
+                    ) {
+                        let base = p
+                            .extra_vars
+                            .iter()
+                            .find(|(k, _)| k == "base_url")
+                            .map(|(_, v)| v.clone())
+                            .unwrap_or_default();
+                        if !r.request_id.is_empty() && p.secret_key.starts_with("shj_") && !base.is_empty() {
+                            if let Ok(cli) = crate::core::snquery::SnClient::with_token(
+                                &base,
+                                &p.secret_key,
+                                std::time::Duration::from_secs(5),
+                            ) {
+                                if let Some(ts) = cli.record_created_at(&r.request_id) {
+                                    let old = upload_ts_is_old(&ts);
+                                    if old {
+                                        existed_note = Some(format!(
+                                            "服务端已有该台记录（原记录时间 {ts}），本次未新增；平台 /pass-query 按 SN 可查"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 let rel = sval(items[*idx].get("rel_path"));
                 {
                     let it = &mut items[*idx];
-                    let state = match res.status.as_str() {
-                        ST_OK => "成功",
-                        ST_CONFLICT => "冲突(人工)",
-                        ST_FAIL => "失败",
-                        ST_DRY_RUN => "dry-run",
-                        other => other,
+                    let lbl = crate::core::logfilter::uploader::state_label(&res.status, &res.resp_status);
+                    let state = if existed_note.is_some() {
+                        "已存在记录"
+                    } else if lbl.is_empty() {
+                        res.status.as_str()
+                    } else {
+                        lbl
                     };
                     it.insert("upload_state".into(), Value::String(state.into()));
                     it.insert("upload_code".into(), Value::String(res.exit_code.map(|c| c.to_string()).unwrap_or_default()));
                     it.insert("request_id".into(), Value::String(res.request_id.clone()));
                     it.insert("resp_status".into(), Value::String(res.resp_status.clone()));
                     it.insert("upload_error".into(), Value::String(res.error.clone()));
+                    // 明细：服务器返回的 record_id / log_status / 是否重复上报（表格悬浮显示）
+                    let detail = if let Some(note) = &existed_note {
+                        if res.detail.is_empty() {
+                            note.clone()
+                        } else {
+                            format!("{note}；{}", res.detail)
+                        }
+                    } else if !res.detail.is_empty() {
+                        res.detail.clone()
+                    } else if !res.error.is_empty() {
+                        res.error.clone()
+                    } else if res.status == ST_DRY_RUN {
+                        "dry-run：只组包校验，未调用回传程序".into()
+                    } else {
+                        String::new()
+                    };
+                    it.insert("upload_detail".into(), Value::String(detail));
                     it.insert("upload_attempts".into(), Value::String(if res.attempts > 0 { res.attempts.to_string() } else { String::new() }));
                     it.insert("upload_elapsed".into(), Value::String(res.elapsed.to_string()));
                 }
                 match res.status.as_str() {
-                    ST_OK => {
+                    ST_OK | ST_EXISTS => {
                         s.upload_ok += 1;
                         handle.upload_ok.fetch_add(1, Ordering::Relaxed);
                     }
@@ -909,7 +1019,11 @@ pub fn run_filter_one(
                     }
                 }
                 if !res.error.is_empty() {
-                    let lvl = if res.status == ST_CONFLICT || res.status == ST_DRY_RUN { "warn" } else { "err" };
+                    let lvl = if res.status == ST_CONFLICT || res.status == ST_EXISTS || res.status == ST_DRY_RUN {
+                        "warn"
+                    } else {
+                        "err"
+                    };
                     log(lvl, &format!("[{}/{}] {} 回传：{}", n + 1, total, rel, res.error));
                 } else {
                     log(
@@ -1359,6 +1473,31 @@ pub fn filter_verdict(summary: &FilterSummary, upload_enabled: bool, dry_run: bo
     (
         format!(
             "提取 {}/{}（未知 {}，跳过 {}）{up}，耗时 {}s，产物 {}",
+            summary.extracted, summary.total, summary.unknown, summary.skipped, summary.elapsed, summary.batch_dir
+        ),
+        true,
+    )
+}
+
+/// **日志解析结论**（只解析、不回传）：提取 / 未知 / 跳过 / 产物；
+/// 没有任何可解析日志 → FAIL；未知类型不判 FAIL（真实目录里混着别的设备日志是常态）。
+pub fn parse_verdict(summary: &FilterSummary) -> (String, bool) {
+    if summary.batches_total > 1 {
+        let (content, ok) = filter_verdict(summary, false, false);
+        return (format!("解析 {content}"), ok);
+    }
+    if summary.total == 0 || summary.extracted == 0 {
+        return (format!("解析：数据为空（文件 {}，提取 {}）", summary.total, summary.extracted), false);
+    }
+    if !summary.mem_stop.is_empty() {
+        return (
+            format!("解析：{}，提取 {}/{}，产物 {}", summary.mem_stop, summary.extracted, summary.total, summary.batch_dir),
+            false,
+        );
+    }
+    (
+        format!(
+            "解析 提取 {}/{}（未知 {}，跳过 {}），耗时 {}s，产物 {}",
             summary.extracted, summary.total, summary.unknown, summary.skipped, summary.elapsed, summary.batch_dir
         ),
         true,

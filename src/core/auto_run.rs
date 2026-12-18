@@ -6,12 +6,66 @@
 
 use crate::core::config::SearchConfig;
 use crate::core::logfilter::engine::{self as fengine, FilterRunCfg};
-use crate::core::logfilter::uploader::UploadProfile;
+use crate::core::logfilter::uploader::{resolve_cli_named, UploadProfile};
 
 use crate::core::logfilter::autoconfig::CliArgs;
 
+/// 按「回传目标」组装上传画像：
+/// - `intunehelper`：视源客户服务器，通用 CLI（intunehelper_cli.exe，参数模板可配）；
+/// - `shj`（默认）：SHJ服务器（OA3 过站），内置 `shj-oa3-upload.exe`，站点固定 `OA3`，
+///   凭证优先显式 `secret_key`，否则用 `[shj]` 账号口令。
+///
+/// CLI 路径与参数只在这里解析一次：日志回传 / 历史重传 / 导出 / 无窗口模式全部走这一处，
+/// 避免某条路忘了兜底（历史重传曾因此一开跑就「CLI 不存在」，整批全红）。
+pub fn build_upload_profiles(cfg: &SearchConfig, app_dir: &str) -> Vec<UploadProfile> {
+    cfg.upload_target_list()
+        .iter()
+        .map(|t| build_profile_for(t, cfg, app_dir))
+        .collect()
+}
+
+/// 单个目标的上传画像（多选目标时每个目标一份，同一批逐目标同步回传）
+fn build_profile_for(target: &str, cfg: &SearchConfig, app_dir: &str) -> UploadProfile {
+    let mut p = UploadProfile {
+        timeout_sec: cfg.timeout_sec,
+        max_retries: cfg.max_retries,
+        lot_fallback: cfg.upload_lot.clone(),
+        operator_fallback: cfg.upload_operator.clone(),
+        target_label: if target == "shj" { "SHJ服务器".into() } else { "视源客户服务器".into() },
+        ..Default::default()
+    };
+    if target == "shj" {
+        p.cli_path = resolve_cli_named(&cfg.cli_path, app_dir, "shj-oa3-upload.exe");
+        // --log-dir ~log_dir~：把每台日志的原始 .log 一起上传（CLI 从该目录找 payload.log_file）
+        // 工站：配置了「工站名」就用它（station_override 覆盖 payload.station）；
+        // 留空则用日志自己的工位任务（task_tag，如 FFT / IFT / OA3），缺失才回落到 --station OA3。
+        // 工站码：配置了才上报（details.legacy.station_code，平台会与映射核对）；留空不上报。
+        p.args = "upload --stdin --secret-key ~secret_key~ --base ~base_url~ --station OA3 --log-dir ~log_dir~".to_string();
+        p.use_stdin = true;
+        p.station_override = {
+            let s = cfg.upload_station_name.trim();
+            if s.is_empty() { None } else { Some(s.to_string()) }
+        };
+        p.station_code = cfg.upload_station_code.trim().to_string();
+        p.secret_key = if cfg.secret_key.trim().is_empty() {
+            format!("{}:{}", cfg.shj_username.trim(), cfg.shj_password)
+        } else {
+            cfg.secret_key.trim().to_string()
+        };
+        p.extra_vars = vec![("base_url".to_string(), cfg.shj_base_url.trim().to_string())];
+    } else {
+        // 视源客户服务器：通用 CLI（默认 intunehelper_cli.exe）+ 参数模板
+        p.cli_path = resolve_cli_named(&cfg.cli_path, app_dir, "intunehelper_cli.exe");
+        p.args = cfg.args.clone();
+        p.use_stdin = cfg.use_stdin();
+        p.secret_key = cfg.secret_key.clone();
+    }
+    p
+}
+
 /// 由 SearchConfig 组装筛选配置（GUI 与无窗口模式共用）
 pub fn filter_cfg_from_cfg(cfg: &SearchConfig, app_dir: &str) -> FilterRunCfg {
+    let profiles = build_upload_profiles(cfg, app_dir);
     let mut rcfg = FilterRunCfg {
         root_dir: cfg.root_dir.clone(),
         out_dir: cfg.out_dir.clone(),
@@ -23,21 +77,17 @@ pub fn filter_cfg_from_cfg(cfg: &SearchConfig, app_dir: &str) -> FilterRunCfg {
         threads: cfg.threads,
         keep_logs: cfg.copy_files,
         record_miss: cfg.record_miss,
-        upload_enabled: cfg.enabled,
+        // 解析档恒不回传；回传档恒回传（界面上已经不再给「启用回传」开关）；
+        // 老档 filter 与重传沿用配置里的开关（重传本身不看这个字段）
+        upload_enabled: match cfg.work_mode.as_str() {
+            "parse" => false,
+            "upload" => true,
+            _ => cfg.enabled,
+        },
         upload_types: cfg.types.clone(),
         dry_run: cfg.dry_run,
-        profile: UploadProfile {
-            // CLI 路径在这里就解析好（显式路径 > 程序目录 > doc/devicehashupload）：
-            // 筛选回传、历史重传、导出、无窗口模式全都走这一处，避免某条路忘了兜底
-            // —— 历史重传曾经正因为没解析，一开跑就是「CLI 不存在」，整批全失败。
-            cli_path: crate::core::logfilter::uploader::resolve_cli(&cfg.cli_path, app_dir),
-            args: cfg.args.clone(),
-            use_stdin: cfg.use_stdin(),
-            timeout_sec: cfg.timeout_sec,
-            max_retries: cfg.max_retries,
-            secret_key: cfg.secret_key.clone(),
-            ..Default::default()
-        },
+        profile: profiles.first().cloned().unwrap_or_default(),
+        profiles,
         app_dir: app_dir.to_string(),
         ui_refresh_ms: cfg.ui_refresh_ms,
         name_filter: cfg.name_filter.clone(),
@@ -47,10 +97,11 @@ pub fn filter_cfg_from_cfg(cfg: &SearchConfig, app_dir: &str) -> FilterRunCfg {
         throttle_ms: cfg.throttle_ms,
         max_files: cfg.max_files,
         cache_capacity_rows: cfg.cache_capacity_rows,
-        // 统一管道的策略选择：TOML 的 work_mode 决定跑扫描/筛选/重传（差异只在这里）。
+        // 统一管道的策略选择：TOML 的 work_mode 决定跑扫描 / 解析 / 回传 / 重传（差异只在这里）。
         // retry 必须原样透传：run_headless 靠它分流去「历史结果重传」，落成 filter 会静默变成日志筛选。
+        // parse / upload = 老 filter 拆出来的两档（流程同一条日志管道，区别只在要不要回传）。
         mode: match cfg.work_mode.as_str() {
-            "scan" | "retry" => cfg.work_mode.clone(),
+            "scan" | "retry" | "parse" | "upload" => cfg.work_mode.clone(),
             _ => "filter".into(),
         },
         keyword: cfg.keyword.clone(),
@@ -64,6 +115,31 @@ pub fn filter_cfg_from_cfg(cfg: &SearchConfig, app_dir: &str) -> FilterRunCfg {
     let fp = crate::core::logfilter::resume::task_fingerprint(&rcfg);
     rcfg.progress_path = crate::core::logfilter::resume::progress_path(&rcfg.out_dir, &fp);
     rcfg
+}
+
+/// 登录一次拿 token（无窗口自动化：整批回传共用这个登录态，不再逐台登录）
+fn shj_login_once(cfg: &SearchConfig) -> Result<String, String> {
+    let timeout = std::time::Duration::from_secs_f64(cfg.shj_timeout_sec.max(3.0));
+    let mut c = crate::core::snquery::SnClient::new(&cfg.shj_base_url, timeout).map_err(|e| e.to_string())?;
+    let info = c
+        .login(cfg.shj_username.trim(), &cfg.shj_password, &cfg.shj_auth_mode)
+        .map_err(|e| e.to_string())?;
+    if info.token.trim().is_empty() {
+        return Err("登录响应没有 token".into());
+    }
+    Ok(info.token)
+}
+
+/// 把 token 塞进 SHJ 目标的画像（只改 SHJ，不动「视源客户服务器」自己的 SecretKey）
+pub(crate) fn apply_shj_token(rcfg: &mut FilterRunCfg, token: &str) {
+    for p in rcfg.profiles.iter_mut() {
+        if p.target_label == "SHJ服务器" {
+            p.secret_key = token.to_string();
+        }
+    }
+    if rcfg.profile.target_label == "SHJ服务器" {
+        rcfg.profile.secret_key = token.to_string();
+    }
 }
 
 /// 无窗口自动化：跑完返回退出码（0=成功，1=有失败项，2=首次生成模板）
@@ -91,7 +167,33 @@ pub fn run_headless(cli: &CliArgs, app_dir: &str) -> i32 {
     // 资源控制：无窗口模式也要按配置调低进程优先级（服务器上别抢生产任务）
     crate::apply_process_priority(&cfg.process_priority);
 
+    // 「SHJ 在线查询」档：不遍历目录，直接按 SN 向服务端要测试结果（GUI 与 --auto 共用一套结论）。
+    if cfg.work_mode == "snquery" {
+        return run_headless_snquery(&cfg, app_dir);
+    }
+
     let rcfg = filter_cfg_from_cfg(&cfg, app_dir);
+    let mut rcfg = rcfg;
+    // SHJ 回传「登录一次覆盖全程」：启动时换一次 token 塞进 SHJ 画像，
+    // 之后 CLI 每次调用直接用 token —— 不再逐台登录（平台侧频繁登录会被限流/记审计）。
+    if !cfg.dry_run && cfg.upload_target_list().iter().any(|t| t == "shj") && !cfg.shj_username.trim().is_empty() && !cfg.shj_password.is_empty() {
+        match shj_login_once(&cfg) {
+            Ok(tok) => {
+                apply_shj_token(&mut rcfg, &tok);
+                let msg = format!(
+                    "SHJ 登录一次（{}），后续回传复用该登录态，不再逐台登录",
+                    cfg.shj_username.trim()
+                );
+                crate::core::app_dir::log_line("findany-run.log", "info", &msg);
+                println!("[findany] {msg}");
+            }
+            Err(e) => {
+                let msg = format!("SHJ 登录失败：{e}（回传将回退为逐台用账号口令登录）");
+                crate::core::app_dir::log_line("findany-run.log", "err", &msg);
+                println!("[findany] {msg}");
+            }
+        }
+    }
     crate::core::app_dir::log_line(
         "findany-run.log",
         "info",
@@ -107,7 +209,11 @@ pub fn run_headless(cli: &CliArgs, app_dir: &str) -> i32 {
         let _handle = crate::core::logfilter::retry::spawn_retry(
             rcfg.root_dir.clone(),
             rcfg.out_dir.clone(),
-            rcfg.profile.clone(),
+            if rcfg.profiles.is_empty() {
+                vec![rcfg.profile.clone()]
+            } else {
+                rcfg.profiles.clone()
+            },
             rcfg.dry_run,
             tx,
         );
@@ -144,6 +250,7 @@ pub fn run_headless(cli: &CliArgs, app_dir: &str) -> i32 {
     } else {
         let (_items, summary) = fengine::run_filter(&rcfg, None, &cancel);
         let is_scan = rcfg.mode == "scan";
+        let is_parse = rcfg.mode == "parse";
         crate::core::app_dir::log_line(
             "findany-run.log",
             "info",
@@ -152,6 +259,11 @@ pub fn run_headless(cli: &CliArgs, app_dir: &str) -> i32 {
                     "自动化结束（扫描）：文件 {}，命中 {}，未命中 {}，跳过 {}，耗时 {}s，产物 {}",
                     summary.total, summary.hit, summary.miss, summary.skipped, summary.elapsed, summary.batch_dir
                 )
+            } else if is_parse {
+                format!(
+                    "自动化结束（解析）：文件 {}，提取 {}，未知 {}，跳过 {}，耗时 {}s，产物 {}",
+                    summary.total, summary.extracted, summary.unknown, summary.skipped, summary.elapsed, summary.batch_dir
+                )
             } else {
                 format!(
                     "自动化结束：文件 {}，提取 {}，跳过 {}，回传 成功{}/冲突{}/失败{}，耗时 {}s，产物 {}",
@@ -159,10 +271,12 @@ pub fn run_headless(cli: &CliArgs, app_dir: &str) -> i32 {
                 )
             },
         );
-        // 扫描与筛选是两套判定：扫描看「命中 > 0」，筛选看提取/回传异常。
+        // 扫描 / 解析 / 回传是三套判定：扫描看「命中 > 0」，解析看「提取 > 0」，回传还要看回传异常。
         // 以前扫描也走 filter_verdict —— 一个都没命中时 --auto 仍报 PASS，结论里连命中数都没有。
         let (content, ok) = if is_scan {
             fengine::scan_verdict(&summary)
+        } else if is_parse {
+            fengine::parse_verdict(&summary)
         } else {
             fengine::filter_verdict(&summary, rcfg.upload_enabled, rcfg.dry_run)
         };
@@ -174,5 +288,94 @@ pub fn run_headless(cli: &CliArgs, app_dir: &str) -> i32 {
             println!("[findany] FAIL {content}");
             1
         }
+    }
+}
+
+/// 无窗口「SN 在线查询」：登录 → 逐台查 → 落 xlsx 产物 → 打 R 结论。
+///
+/// 与 GUI 同一条执行体（`snquery::run`），差异只在进度回调与产物落地方式；
+/// 结论也共用 `snquery::verdict`，界面与 `--auto` 不会各说一套。
+pub fn run_headless_snquery(cfg: &SearchConfig, app_dir: &str) -> i32 {
+    use serde_json::{Map, Value};
+    let qcfg = crate::core::snquery::SnQueryCfg::from_cfg(cfg);
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    crate::core::app_dir::log_line(
+        "findany-run.log",
+        "info",
+        &format!(
+            "在线检索开跑 server={} 账号={} 认证={} 检索词 {} 个 平台={} 工站={} 数据类型={}",
+            qcfg.base_url,
+            qcfg.username,
+            qcfg.auth_mode,
+            qcfg.keywords.len(),
+            if qcfg.platform.is_empty() { "全部" } else { qcfg.platform.as_str() },
+            if qcfg.station.is_empty() { "全部" } else { qcfg.station.as_str() },
+            qcfg.data_type
+        ),
+    );
+    let log = |lvl: &str, msg: &str| {
+        crate::core::app_dir::log_line("findany-run.log", lvl, msg);
+        println!("[findany] {msg}");
+    };
+    let progress = |_d: usize, _t: usize, _sn: &str, _st: &str| {};
+    let mut rows: Vec<Map<String, Value>> = Vec::new();
+    let mut on_item = |row: &Map<String, Value>| rows.push(row.clone());
+    let out = crate::core::snquery::run(&qcfg, &cancel, &log, &progress, &mut on_item);
+
+    // 产物：测试数据 → 批次目录 + sn_query_result.xlsx；完整日志 → run 已建批次目录并落 logs/
+    // （这里再补一份记录清单 xlsx；产物写失败不影响退出码：结论已经在 R 行里）
+    let mut product = String::new();
+    if !rows.is_empty() {
+        let batch = if !out.batch_dir.is_empty() {
+            Ok(out.batch_dir.clone())
+        } else {
+            crate::core::exporter::make_batch_dir(&cfg.out_dir).map(|b| b.path)
+        };
+        match batch {
+            Ok(batch) => {
+                let path = std::path::Path::new(&batch).join("sn_query_result.xlsx");
+                let summary: Vec<(&str, String)> = vec![
+                    ("模式", "在线检索（SHJ 观星台）".to_string()),
+                    ("服务端", qcfg.base_url.clone()),
+                    ("登录账号", qcfg.username.clone()),
+                    ("认证方式", qcfg.auth_mode.clone()),
+                    ("检索词", qcfg.keywords.join("，")),
+                    ("测试平台", if qcfg.platform.is_empty() { "全部".into() } else { qcfg.platform.clone() }),
+                    ("工站", if qcfg.station.is_empty() { "全部".into() } else { qcfg.station.clone() }),
+                    ("数据类型", if qcfg.wants_logs() { "完整日志文件".into() } else { "测试数据".into() }),
+                    ("记录数 / SN 台数", format!("{} / {}", out.records, out.sns)),
+                    ("通过 / 未通过", format!("{} / {}", out.passed, out.failed)),
+                    ("未找到 / 查询失败", format!("{} / {}", out.missing, out.errors)),
+                    ("日志 下载 / 缺失", format!("{} / {}", out.logs_ok, out.logs_missing)),
+                    ("耗时(秒)", format!("{:.2}", out.elapsed)),
+                    ("导出时间", chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()),
+                    ("说明", "一条 = 一个工站的一次过站记录；未找到/查询失败看「说明」列".to_string()),
+                ];
+                match crate::core::logfilter::report::export_sn_excel(&path.to_string_lossy(), &rows, &summary) {
+                    Ok(p) => product = format!("，产物 {p}"),
+                    Err(e) => crate::core::app_dir::log_line(
+                        "findany-run.log",
+                        "err",
+                        &format!("导出在线查询 Excel 失败：{e}"),
+                    ),
+                }
+            }
+            Err(e) => crate::core::app_dir::log_line(
+                "findany-run.log",
+                "err",
+                &format!("创建产物目录失败（{}）：{e}", cfg.out_dir),
+            ),
+        }
+    }
+    let _ = app_dir;
+    let (content, ok) = crate::core::snquery::verdict(&out, cfg.shj_offline_ok);
+    let content = format!("{content}{product}");
+    crate::core::result::emit(&content, ok, "snquery");
+    if ok {
+        println!("[findany] PASS {content}");
+        0
+    } else {
+        println!("[findany] FAIL {content}");
+        1
     }
 }

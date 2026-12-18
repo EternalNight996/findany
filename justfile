@@ -40,20 +40,27 @@ recursive = true
 ui_refresh_ms = 200            # 界面实时渲染间隔(ms)：每满这么久推一批给表格；0=只在结束时出结果
 name_filter = ""                # 文件名包含（子串，不分大小写）：空=不过滤（只挑名字带某段的文件）
 mem_limit_mb = 0               # 内存上限(MB)：超过就主动安全停止（不会无声无息挂掉）；0=自动取物理内存的 90%
-batch_dirs = false             # true：按 root_dir 的一级子目录分批跑（百万级目录推荐；内存只跟最大子目录有关）
-batch_name_filter = ""          # 分批时只挑名字含这段的子目录（空=全部）
 threads = 8                    # 并发线程 1~64：服务器上跑就调小（1~4），别抢生产任务
 throttle_ms = 0                # 每批之间的休眠(ms, 0~5000)：给 CPU/磁盘/网络盘让路，服务器上建议 20~200
 max_files = 0                  # 最多处理多少个文件(0=不限)：防目录跑飞
+cache_capacity_rows = 5000      # 行缓存容量(0=不限)：超过立即淘汰最旧，UI「加载更多」可拉回
 
 [run]
 auto_start = false             # 改 true：启动即自动「检测→回传→倒计时关」
 countdown_sec = 3              # 完成后倒计时，归零自动关程序
 auto_close = true
 process_priority = "normal"     # normal | below_normal | idle：服务器上建议 below_normal 或 idle（仅 Windows 生效）
+work_mode = "parse"             # 上次用的工作模式：scan 通用扫描 | parse 日志解析 | upload 数据回传
+                                # | retry 历史结果重传 | snquery SHJ 在线查询（按 SN 直查测试结果）
+                                # 启动时直接进这个模式的界面（点保存配置时自动写回）
 
 [upload]
 enabled = true
+target = "shj"                 # 回传目标：intunehelper 视源客户服务器 | shj SHJ服务器（OA3 过站）
+operator = ""                  # 操作员（shj 目标：日志里没有 worker_no 时用）
+lot_no = ""                    # 批次号（shj 目标：日志里没有 mo_lot_no 时用）
+station_name = "OA3"           # SHJ 工站名：OA3 回传固定工站 OA3（清空=取日志「工位任务」如 FFT/IFT/OA3；填了强制用它，必须命中平台工站映射）
+station_code = "SHJ001"        # SHJ 工站码：OA3→SHJ001，必须与平台「工站 → MES 连接映射」一致（清空=不上报）
 dry_run = true                 # 先 true 演练（只组包不打网），无误后改 false
 types = ["etest(OA3)"]         # 参与回传的判型
 cli_path = ""                  # 空=程序目录下 intunehelper_cli.exe
@@ -61,6 +68,45 @@ secret_key = ""                # 正式回传必填；本文件勿提交仓库
 args = "upload --stdin --secret-key ~secret_key~"
 timeout_sec = 60
 max_retries = 3
+
+# SHJ 观星台在线查询（「SN 在线直查」模式用；五个模式共用这一段）
+[shj]
+base_url = "http://127.0.0.1:18081"   # 服务端地址：只支持 http://（厂内局域网直连/反代地址）
+username = ""                   # 登录账号：SHJ 账号或 MES 账号（认证方式 auto 时自动选入口）
+password = ""                   # 登录口令；本文件勿提交仓库
+auth_mode = "auto"              # auto 按账号类型自动选 | shj 平台本地账号 | mes 客户 MES 账号
+remember_password = true        # true = 保存口令并在下次启动时自动登录；false = 口令不落盘、每次手动登录
+sn_list = ""                    # 检索词：SN / 批次号 / 工单号（一行一个；逗号/分号也可；支持 * 通配）
+platform = ""                   # 查询类型-测试平台（空=全部；如 e-autotest / hg-autotest）
+station = ""                    # 查询类型-工站（空=全部；如 IFT / OFT）
+data_type = "test_data"         # 数据类型：test_data 测试数据 | full_logs 完整日志文件
+auto_export = true              # 获取后自动导出（默认开）
+limit = 50                      # 每次查询最多多少条记录（1~10000；批次查询建议 10000）
+timeout_sec = 10                # 单次请求超时（秒）
+offline_ok = false              # true = 查询失败不判 FAIL（断网只记日志、不拦产线）
+
+# ---------- 各个模式自己的模版（左侧栏的数据按模式独立存这里，互不影响） ----------
+# 上面 [filter]/[upload]/[run] = 「当前模式」的镜像（findany --auto 与老工具只认它们）；
+# 下面这些段由「保存配置」写入：切模式读各自那份，改哪个模式只动哪个模式。
+[modes.scan.filter]
+[modes.scan.upload]
+[modes.scan.run]
+
+[modes.parse.filter]
+[modes.parse.upload]
+[modes.parse.run]
+
+[modes.upload.filter]
+[modes.upload.upload]
+[modes.upload.run]
+
+[modes.retry.filter]
+[modes.retry.upload]
+[modes.retry.run]
+
+[modes.snquery.filter]
+[modes.snquery.upload]
+[modes.snquery.run]
 '''
 default:
     @just --list

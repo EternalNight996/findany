@@ -83,11 +83,17 @@ auto_start = false             # 改 true：启动即自动「检测→回传→
 countdown_sec = 3              # 完成后倒计时，归零自动关程序
 auto_close = true
 process_priority = "normal"     # normal | below_normal | idle：服务器上建议 below_normal 或 idle（仅 Windows 生效）
-work_mode = "filter"            # 上次用的工作模式：scan 通用扫描 | filter 日志筛选回传 | retry 历史结果重传
+work_mode = "parse"             # 上次用的工作模式：scan 通用扫描 | parse 日志解析 | upload 数据回传
+                                # | retry 历史结果重传 | snquery SN 在线查询（按 SN 直查测试结果）
                                 # 启动时直接进这个模式的界面（点保存配置时自动写回）
 
 [upload]
 enabled = true
+target = "shj"                 # 回传目标：intunehelper 视源客户服务器 | shj SHJ服务器（OA3 过站）
+operator = ""                  # 操作员（shj 目标：日志里没有 worker_no 时用）
+lot_no = ""                    # 批次号（shj 目标：日志里没有 mo_lot_no 时用）
+station_name = "OA3"           # SHJ 工站名：OA3 回传固定工站 OA3（清空=取日志「工位任务」如 FFT/IFT/OA3；填了强制用它，必须命中平台工站映射）
+station_code = "SHJ001"        # SHJ 工站码：OA3→SHJ001，必须与平台「工站 → MES 连接映射」一致（清空=不上报）
 dry_run = true                 # 先 true 演练（只组包不打网），无误后改 false
 types = ["etest(OA3)"]         # 参与回传的判型
 cli_path = ""                  # 空=程序目录下 intunehelper_cli.exe
@@ -96,20 +102,44 @@ args = "upload --stdin --secret-key ~secret_key~"
 timeout_sec = 60
 max_retries = 3
 
-# ---------- 三个模式各自的模版（左侧栏的数据按模式独立存这里，互不影响） ----------
+# SHJ 观星台在线查询（「SN 在线直查」模式用；五个模式共用这一段）
+[shj]
+base_url = "http://127.0.0.1:18081"   # 服务端地址：只支持 http://（厂内局域网直连/反代地址）
+username = ""                   # 登录账号：SHJ 账号或 MES 账号（认证方式 auto 时自动选入口）
+password = ""                   # 登录口令；本文件勿提交仓库
+auth_mode = "auto"              # auto 按账号类型自动选 | shj 平台本地账号 | mes 客户 MES 账号
+remember_password = true        # true = 保存口令并在下次启动时自动登录；false = 口令不落盘、每次手动登录
+sn_list = ""                    # 检索词：SN / 批次号 / 工单号（一行一个；逗号/分号也可；支持 * 通配）
+platform = ""                   # 查询类型-测试平台（空=全部；如 e-autotest / hg-autotest）
+station = ""                    # 查询类型-工站（空=全部；如 IFT / OFT）
+data_type = "test_data"         # 数据类型：test_data 测试数据 | full_logs 完整日志文件
+auto_export = true              # 获取后自动导出（默认开）
+limit = 50                      # 每次查询最多多少条记录（1~10000；批次查询建议 10000）
+timeout_sec = 10                # 单次请求超时（秒）
+offline_ok = false              # true = 查询失败不判 FAIL（断网只记日志、不拦产线）
+
+# ---------- 各个模式自己的模版（左侧栏的数据按模式独立存这里，互不影响） ----------
 # 上面 [filter]/[upload]/[run] = 「当前模式」的镜像（findany --auto 与老工具只认它们）；
 # 下面这些段由「保存配置」写入：切模式读各自那份，改哪个模式只动哪个模式。
 [modes.scan.filter]
 [modes.scan.upload]
 [modes.scan.run]
 
-[modes.filter.filter]
-[modes.filter.upload]
-[modes.filter.run]
+[modes.parse.filter]
+[modes.parse.upload]
+[modes.parse.run]
+
+[modes.upload.filter]
+[modes.upload.upload]
+[modes.upload.run]
 
 [modes.retry.filter]
 [modes.retry.upload]
 [modes.retry.run]
+
+[modes.snquery.filter]
+[modes.snquery.upload]
+[modes.snquery.run]
 "#;
 
 /// 输出默认 toml；成功 true。已存在时不覆盖。
@@ -194,6 +224,9 @@ fn parse_at(doc: &toml::Value, pre: &str, base: &SearchConfig) -> SearchConfig {
     let f = sec(pre, "filter");
     let u = sec(pre, "upload");
     let r = sec(pre, "run");
+    let j = sec(pre, "shj");
+    // 老档 work_mode = "filter"：按「当时是否开了回传」拆成 upload / parse（未开回传=纯解析）
+    let legacy_upload_on = bool_of(doc, &u, "enabled", base.enabled);
     SearchConfig {
         root_dir: str_of(doc, &f, "root_dir", &base.root_dir),
         name_filter: str_of(doc, &f, "name_filter", &base.name_filter),
@@ -227,18 +260,42 @@ fn parse_at(doc: &toml::Value, pre: &str, base: &SearchConfig) -> SearchConfig {
         cli_path: str_of(doc, &u, "cli_path", &base.cli_path),
         secret_key: str_of(doc, &u, "secret_key", &base.secret_key),
         args: str_of(doc, &u, "args", &base.args),
+        // 回传目标：intunehelper / shj 都合法；其它值（手改错）回落到 shj
+        upload_target: {
+            let t = str_of(doc, &u, "target", &base.upload_target);
+            if t == "intunehelper" || t == "shj" { t } else { "shj".to_string() }
+        },
+        upload_operator: str_of(doc, &u, "operator", &base.upload_operator),
+        upload_lot: str_of(doc, &u, "lot_no", &base.upload_lot),
+        upload_station_name: str_of(doc, &u, "station_name", &base.upload_station_name),
+        upload_station_code: str_of(doc, &u, "station_code", &base.upload_station_code),
         timeout_sec: float_of(doc, &u, "timeout_sec", base.timeout_sec),
         max_retries: int_of(doc, &u, "max_retries", base.max_retries),
+        shj_base_url: str_of(doc, &j, "base_url", &base.shj_base_url),
+        shj_username: str_of(doc, &j, "username", &base.shj_username),
+        shj_password: str_of(doc, &j, "password", &base.shj_password),
+        shj_auth_mode: str_of(doc, &j, "auth_mode", &base.shj_auth_mode),
+        remember_password: bool_of(doc, &j, "remember_password", base.remember_password),
+        shj_sn_list: str_of(doc, &j, "sn_list", &base.shj_sn_list),
+        shj_platform: str_of(doc, &j, "platform", &base.shj_platform),
+        shj_station: str_of(doc, &j, "station", &base.shj_station),
+        shj_data_type: str_of(doc, &j, "data_type", &base.shj_data_type),
+        shj_auto_export: bool_of(doc, &j, "auto_export", base.shj_auto_export),
+        shj_limit: int_of(doc, &j, "limit", base.shj_limit).clamp(1, 10_000),
+        shj_timeout_sec: float_of(doc, &j, "timeout_sec", base.shj_timeout_sec),
+        shj_offline_ok: bool_of(doc, &j, "offline_ok", base.shj_offline_ok),
         auto_start: bool_of(doc, &r, "auto_start", base.auto_start),
         countdown_sec: int_of(doc, &r, "countdown_sec", base.countdown_sec),
         auto_close: bool_of(doc, &r, "auto_close", base.auto_close),
         process_priority: str_of(doc, &r, "process_priority", &base.process_priority),
-        // 上次用的工作模式：启动时直接进这个模式的界面（scan / filter / retry）。
+        // 上次用的工作模式：启动时直接进这个模式的界面（scan / parse / upload / retry / snquery）。
+        // 老档 `filter`（日志筛选/回传合成一档）按当时是否开了回传迁移到 upload / parse；
         // 非法值回落默认，避免手改 toml 写错就进不去界面。
         work_mode: {
             let v = str_of(doc, &r, "work_mode", &base.work_mode);
             match v.as_str() {
-                "scan" | "filter" | "retry" => v,
+                "scan" | "parse" | "upload" | "retry" | "snquery" => v,
+                "filter" => (if legacy_upload_on { "upload" } else { "parse" }).to_string(),
                 _ => base.work_mode.clone(),
             }
         },
@@ -267,20 +324,47 @@ pub fn load_config(path: &Path) -> SearchConfig {
 
 // ---------- 写回（合并受管键，保留注释 / auto_start / 其余键） ----------
 
-/// 三个模式各自的模版（顺序固定：**scan / filter / retry**）。
+/// 工作模式固定顺序（界面下标与 [modes.*] 段名都按这个来）：
+/// **scan / parse / upload / retry / snquery**
+pub const MODE_KEYS: [&str; 5] = ["scan", "parse", "upload", "retry", "snquery"];
+
+/// 该模式在 toml 里有没有自己的模版段（任一子段存在即算有）
+fn has_mode_sections(doc: &toml::Value, key: &str) -> bool {
+    ["filter", "upload", "run"]
+        .iter()
+        .any(|s| table(doc, &format!("modes.{key}.{s}")).is_some())
+}
+
+/// 五个模式各自的模版（顺序固定：**scan / parse / upload / retry / snquery**）。
 ///
 /// 左侧栏的数据按模式独立：切模式读各自那份、保存时各写各的，互不覆盖。
-/// `[modes.<模式>.*]` 段不存在时，该模式整份回落到顶层（老档第一次升级就是这个状态）。
-pub fn load_mode_configs(path: &Path) -> [SearchConfig; 3] {
+/// `[modes.<模式>.*]` 段不存在时，该模式整份回落到顶层（老档第一次升级就是这个状态）；
+/// 老档只有 `[modes.filter.*]`（解析+回传合一），parse / upload 都先回落到它，
+/// 再按各自语义钉住回传开关（解析档永不回传）。
+pub fn load_mode_configs(path: &Path) -> [SearchConfig; 5] {
     let base = load_config(path);
     let text = std::fs::read_to_string(path).unwrap_or_default();
-    let mut out = [base.clone(), base.clone(), base.clone()];
-    for (i, key) in ["scan", "filter", "retry"].iter().enumerate() {
-        let mut c = parse_mode(&text, key, &base);
+    let doc: toml::Value = text.parse().unwrap_or(toml::Value::Table(Default::default()));
+    let mut out = [base.clone(), base.clone(), base.clone(), base.clone(), base.clone()];
+    for (i, key) in MODE_KEYS.iter().enumerate() {
+        let mut c = if has_mode_sections(&doc, key) {
+            parse_mode(&text, key, &base)
+        } else if (*key == "parse" || *key == "upload") && has_mode_sections(&doc, "filter") {
+            // 老档：一档拆两档 —— 先继承老 filter 那份，再由各自语义覆盖
+            parse_mode(&text, "filter", &base)
+        } else {
+            parse_mode(&text, key, &base)
+        };
         if c.out_dir.is_empty() {
             c.out_dir = base.out_dir.clone();
         }
         c.work_mode = (*key).to_string();
+        // 解析档：只解析，回传开关恒关；回传档：恒开（界面不再给「启用回传」开关）
+        if *key == "parse" {
+            c.enabled = false;
+        } else if *key == "upload" {
+            c.enabled = true;
+        }
         out[i] = c;
     }
     out
@@ -323,6 +407,11 @@ fn upload_keys() -> Vec<(&'static str, &'static str)> {
         ("cli_path", "cli_path"),
         ("secret_key", "secret_key"),
         ("args", "args"),
+        ("target", "upload_target"),
+        ("operator", "upload_operator"),
+        ("lot_no", "upload_lot"),
+        ("station_name", "upload_station_name"),
+        ("station_code", "upload_station_code"),
         ("timeout_sec", "timeout_sec"),
         ("max_retries", "max_retries"),
     ]
@@ -339,17 +428,38 @@ fn run_keys() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
+/// `shj` 段的受管键（SHJ 在线查询：地址 / 账号 / 清单 / 上限）。
+/// 与 filter/upload/run 不同：这一段**不分模式**（四个模式共用同一份服务端与账号配置）。
+fn shj_keys() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("base_url", "shj_base_url"),
+        ("username", "shj_username"),
+        ("password", "shj_password"),
+        ("auth_mode", "shj_auth_mode"),
+        ("remember_password", "remember_password"),
+        ("sn_list", "shj_sn_list"),
+        ("platform", "shj_platform"),
+        ("station", "shj_station"),
+        ("data_type", "shj_data_type"),
+        ("auto_export", "shj_auto_export"),
+        ("limit", "shj_limit"),
+        ("timeout_sec", "shj_timeout_sec"),
+        ("offline_ok", "shj_offline_ok"),
+    ]
+}
+
 /// 受管键表：[段] -> [(toml 键, SearchConfig 字段)]
 ///
 /// 顶层三段 = **当前模式**的镜像（`findany --auto` 与老工具只认它们）；
-/// `modes.<模式>.<段>` = 三个模式各自的模版（左侧栏数据按模式独立），互不影响。
+/// `modes.<模式>.<段>` = 五个模式各自的模版（左侧栏数据按模式独立），互不影响。
 fn managed_keys() -> Vec<(String, Vec<(&'static str, &'static str)>)> {
     let mut v: Vec<(String, Vec<(&'static str, &'static str)>)> = vec![
         ("filter".to_string(), filter_keys()),
         ("upload".to_string(), upload_keys()),
         ("run".to_string(), run_keys()),
+        ("shj".to_string(), shj_keys()),
     ];
-    for m in ["scan", "filter", "retry"] {
+    for m in MODE_KEYS {
         v.push((format!("modes.{m}.filter"), filter_keys()));
         v.push((format!("modes.{m}.upload"), upload_keys()));
         v.push((format!("modes.{m}.run"), run_keys()));
@@ -388,11 +498,31 @@ fn cfg_value(cfg: &SearchConfig, key: &str) -> Value {
         "cli_path" => Value::String(cfg.cli_path.clone()),
         "secret_key" => Value::String(cfg.secret_key.clone()),
         "args" => Value::String(cfg.args.clone()),
+        "upload_target" => Value::String(cfg.upload_target.clone()),
+        "upload_operator" => Value::String(cfg.upload_operator.clone()),
+        "upload_lot" => Value::String(cfg.upload_lot.clone()),
+        "upload_station_name" => Value::String(cfg.upload_station_name.clone()),
+        "upload_station_code" => Value::String(cfg.upload_station_code.clone()),
         "timeout_sec" => Value::Number(serde_json::Number::from_f64(cfg.timeout_sec).unwrap_or_else(|| 60.into())),
         "max_retries" => Value::Number(cfg.max_retries.into()),
         "auto_start" => Value::Bool(cfg.auto_start),
         "countdown_sec" => Value::Number(cfg.countdown_sec.into()),
         "auto_close" => Value::Bool(cfg.auto_close),
+        "shj_base_url" => Value::String(cfg.shj_base_url.clone()),
+        "shj_username" => Value::String(cfg.shj_username.clone()),
+        "shj_password" => Value::String(cfg.shj_password.clone()),
+        "shj_auth_mode" => Value::String(cfg.shj_auth_mode.clone()),
+        "remember_password" => Value::Bool(cfg.remember_password),
+        "shj_sn_list" => Value::String(cfg.shj_sn_list.clone()),
+        "shj_platform" => Value::String(cfg.shj_platform.clone()),
+        "shj_station" => Value::String(cfg.shj_station.clone()),
+        "shj_data_type" => Value::String(cfg.shj_data_type.clone()),
+        "shj_auto_export" => Value::Bool(cfg.shj_auto_export),
+        "shj_limit" => Value::Number(cfg.shj_limit.into()),
+        "shj_timeout_sec" => {
+            Value::Number(serde_json::Number::from_f64(cfg.shj_timeout_sec).unwrap_or_else(|| 10.into()))
+        }
+        "shj_offline_ok" => Value::Bool(cfg.shj_offline_ok),
         _ => Value::Null,
     }
 }
@@ -430,26 +560,26 @@ fn set_last(v: &mut Vec<(String, usize)>, section: &str, idx: usize) {
 }
 
 /// 段名 → 用哪一份配置：`modes.<模式>.<段>` 用该模式的模版；顶层 filter/upload/run 用当前模式那份。
-/// （顶层段名的第二段不存在 → 落到 current）
-fn cfg_for_section<'a>(sec: &str, current: &'a SearchConfig, modes: &'a [SearchConfig; 3]) -> &'a SearchConfig {
-    match sec.split('.').nth(1) {
-        Some("scan") => &modes[0],
-        Some("filter") => &modes[1],
-        Some("retry") => &modes[2],
-        _ => current,
+/// （顶层段名的第二段不存在 → 落到 current；老档遗留的 `modes.filter.*` 不在受管键里，不会被写）
+fn cfg_for_section<'a>(sec: &str, current: &'a SearchConfig, modes: &'a [SearchConfig; 5]) -> &'a SearchConfig {
+    if let Some(k) = sec.split('.').nth(1) {
+        if let Some(i) = MODE_KEYS.iter().position(|m| *m == k) {
+            return &modes[i];
+        }
     }
+    current
 }
 
 /// 把配置合并回 toml：受管键改右值，缺键补齐到对应段末尾；
 /// 注释、空行、run.auto_start 与其它未管键原样保留。返回写入路径。
 pub fn save_config(path: &Path, cfg: &SearchConfig) -> std::io::Result<String> {
-    // 兼容入口（自动化 / 测试）：只按一份配置写，三个模式段与顶层取同一个值
-    let modes = [cfg.clone(), cfg.clone(), cfg.clone()];
+    // 兼容入口（自动化 / 测试）：只按一份配置写，五个模式段与顶层取同一个值
+    let modes = [cfg.clone(), cfg.clone(), cfg.clone(), cfg.clone(), cfg.clone()];
     save_config_all(path, cfg, &modes)
 }
 
-/// 保存：顶层三段 = `current`（当前模式）的镜像，另加三个模式各自的模版段。
-pub fn save_config_all(path: &Path, current: &SearchConfig, modes: &[SearchConfig; 3]) -> std::io::Result<String> {
+/// 保存：顶层三段 = `current`（当前模式）的镜像，另加五个模式各自的模版段。
+pub fn save_config_all(path: &Path, current: &SearchConfig, modes: &[SearchConfig; 5]) -> std::io::Result<String> {
     if !path.exists() {
         write_default(path);
     }
@@ -478,8 +608,13 @@ pub fn save_config_all(path: &Path, current: &SearchConfig, modes: &[SearchConfi
 
     for ln in &lines {
         let s = ln.trim();
-        if s.starts_with('[') && s.ends_with(']') {
-            section = s[1..s.len() - 1].trim().to_string();
+        // 段头允许带行尾注释（`[shj]  # 说明`）：只取第一个 `]` 之前的段名。
+        // 旧实现要求整行以 `]` 结尾，带注释的段头会被当成普通行 → 段名不切换，
+        // 后面「缺键补齐」就会再补一个同名段（TOML 不允许重复段，整份配置直接解析失败）。
+        if s.starts_with('[') {
+            if let Some(end) = s.find(']') {
+                section = s[1..end].trim().to_string();
+            }
         }
         if !s.starts_with('#') {
             if let Some((key, _)) = s.split_once('=') {
@@ -549,4 +684,45 @@ pub fn ensure_config_file(path: &Path) -> bool {
         return false;
     }
     write_default(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 默认模板必须是**合法 TOML**，且「写默认 → 改值 → 保存 → 读回」要原样往返。
+    ///
+    /// 这个用例守的是两类低概率但致命的错：① 模板里写成非法 TOML（parse 全盘回落默认值，
+    /// 界面看起来正常、实际一个设置都没生效）；② 受管键漏登记（改了保存后不生效）。
+    #[test]
+    fn default_template_is_valid_toml_and_roundtrips() {
+        let dir = std::env::temp_dir().join("findany-cfg-roundtrip");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("findany.toml");
+        assert!(write_default(&p), "默认模板没写出来");
+        let text = std::fs::read_to_string(&p).unwrap();
+        match text.parse::<toml::Value>() {
+            Ok(_) => {}
+            Err(e) => panic!("默认模板不是合法 TOML：{e}\n----\n{text}"),
+        }
+        let mut cfg = load_config(&p);
+        cfg.keyword = "KW-X".into();
+        cfg.threads = 16;
+        cfg.out_dir = "D:/out-x".into();
+        cfg.shj_username = "ro".into();
+        cfg.shj_sn_list = "SN-A\nSN-B".into();
+        save_config(&p, &cfg).unwrap();
+        let saved_text = std::fs::read_to_string(&p).unwrap();
+        if let Err(e) = saved_text.parse::<toml::Value>() {
+            panic!("保存后的文件不是合法 TOML：{e}");
+        }
+        let back = load_config(&p);
+        assert_eq!(back.threads, 16, "threads 没写回");
+        assert_eq!(back.keyword, "KW-X", "keyword 没写回");
+        assert_eq!(back.out_dir, "D:/out-x", "out_dir 没写回");
+        assert_eq!(back.shj_username, "ro", "[shj] username 没写回");
+        assert_eq!(back.shj_sn_list, "SN-A\nSN-B", "[shj] sn_list 没写回");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

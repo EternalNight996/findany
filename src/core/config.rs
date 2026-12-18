@@ -55,6 +55,18 @@ fn default_cache_capacity_rows() -> i64 {
 fn default_true() -> bool {
     true
 }
+fn default_shj_base_url() -> String {
+    "http://127.0.0.1:18081".into()
+}
+fn default_shj_auth_mode() -> String {
+    crate::core::snquery::AUTH_AUTO.into()
+}
+fn default_shj_limit() -> i64 {
+    50
+}
+fn default_shj_timeout() -> f64 {
+    10.0
+}
 
 /// 一次扫描 / 筛选的完整配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -111,20 +123,60 @@ pub struct SearchConfig {
     pub cli_path: String,
     pub secret_key: String,
     pub args: String,
+    /// 回传目标：`intunehelper` 视源客户服务器（通用 CLI）/ `shj` SHJ服务器（OA3 过站）。
+    /// 非法值加载时回落到 `shj`。
+    pub upload_target: String,
+    /// 操作员兜底（SHJ 目标：日志里没有 worker_no 时用这个）
+    pub upload_operator: String,
+    /// 批次号兜底（SHJ 目标：日志里没有 mo_lot_no 时用这个）
+    pub upload_lot: String,
+    /// SHJ 工站名（默认 OA3 = OA3 回传固定工站；清空=取日志「工位任务」task_tag，缺失回落 OA3）
+    pub upload_station_name: String,
+    /// SHJ 工站码（默认 SHJ001，必须与平台「工站 → MES 连接映射」一致；清空=不上报）
+    pub upload_station_code: String,
     pub timeout_sec: f64,
     pub max_retries: i64,
 
+    // ---------- [shj] 在线查询（SHJ 观星台） ----------
+    /// 服务端地址（只支持 http://，厂内局域网直连；走 Web 反代时填反代地址）
+    pub shj_base_url: String,
+    /// 登录账号：SHJ 账号或 MES 账号（由 `shj_auth_mode` / 服务端提示决定走哪个入口）
+    pub shj_username: String,
+    /// 登录口令（明文存本机 findany.toml，与既有 `secret_key` 同口径：本文件勿提交仓库）
+    pub shj_password: String,
+    /// 认证方式：auto（按账号类型自动选入口）| shj（平台本地账号）| mes（客户 MES 账号）
+    pub shj_auth_mode: String,
+    /// 保存口令并在下次启动时自动登录（取消勾选则口令不落盘、需手动登录）
+    pub remember_password: bool,
+    /// 待查询 SN 清单（换行/逗号/分号分隔；一行一个）
+    pub shj_sn_list: String,
+    /// 测试平台过滤（空=全部；按 test_platform 子串匹配，如 e-autotest / hg-autotest）
+    pub shj_platform: String,
+    /// 工站过滤（空=全部；精确匹配 station_name，如 IFT / OFT）
+    pub shj_station: String,
+    /// 数据类型：`test_data` 测试数据 / `full_logs` 完整日志文件
+    pub shj_data_type: String,
+    /// 获取后自动导出（默认开）
+    pub shj_auto_export: bool,
+    /// 每次查询最多取多少条记录（1~10000）
+    pub shj_limit: i64,
+    /// 单次请求超时（秒）
+    pub shj_timeout_sec: f64,
+    /// 查询失败不判 FAIL（断网只记日志、不拦产线；默认 false = 失败就要有人看到）
+    pub shj_offline_ok: bool,
+
     // ---------- [run] ----------
     /// 启动即自动开跑（GUI 与 --auto 共用）
-    pub auto_start: bool,
-    pub countdown_sec: i64,
+    pub auto_start: bool,    pub countdown_sec: i64,
     /// 倒计时归零自动关程序；关时只收提示
     pub auto_close: bool,
     /// 进程优先级：normal | below_normal | idle（服务器上别抢生产任务的资源；仅 Windows 生效）
     pub process_priority: String,
 
     // ---------- 界面 ----------
-    /// 上次选择的工作模式：`scan` 通用扫描 | `filter` 日志筛选回传 | `retry` 历史结果重传。
+    /// 上次选择的工作模式：`scan` 通用扫描 | `parse` 日志解析 | `upload` 数据回传 |
+    /// `retry` 历史结果重传 | `snquery` SN 在线查询（老档的 `filter` 会按「是否开了回传」
+    /// 自动迁移成 `upload` / `parse`）。
     /// **落盘**（不再是运行期字段）：下次启动直接进上次用的那个模式的界面。
     pub work_mode: String,
 }
@@ -159,8 +211,26 @@ impl Default for SearchConfig {
             cli_path: String::new(),
             secret_key: String::new(),
             args: default_upload_args(),
+            upload_target: "shj".into(),
+            upload_operator: String::new(),
+            upload_lot: String::new(),
+            upload_station_name: "OA3".into(),
+            upload_station_code: "SHJ001".into(),
             timeout_sec: default_upload_timeout(),
             max_retries: default_upload_retries(),
+            shj_base_url: default_shj_base_url(),
+            shj_username: String::new(),
+            shj_password: String::new(),
+            shj_auth_mode: default_shj_auth_mode(),
+            remember_password: true,
+            shj_sn_list: String::new(),
+            shj_platform: String::new(),
+            shj_station: String::new(),
+            shj_data_type: "test_data".into(),
+            shj_auto_export: true,
+            shj_limit: default_shj_limit(),
+            shj_timeout_sec: default_shj_timeout(),
+            shj_offline_ok: false,
             auto_start: false,
             countdown_sec: default_countdown(),
             auto_close: false,
@@ -172,13 +242,32 @@ impl Default for SearchConfig {
 
 impl SearchConfig {
     /// 校验，返回错误列表（空=通过）。与 Python 版逐条对齐。
+    /// 回传目标列表：`upload_target` 支持逗号分隔多选（如 `intunehelper,shj`，同一批同步回传两个目标）。
+    /// 未知值忽略；全空时回落 SHJ（与旧行为一致）。
+    pub fn upload_target_list(&self) -> Vec<String> {
+        let mut v: Vec<String> = Vec::new();
+        for t in self.upload_target.split(',').map(|s| s.trim().to_ascii_lowercase()) {
+            if matches!(t.as_str(), "intunehelper" | "shj") && !v.contains(&t) {
+                v.push(t);
+            }
+        }
+        if v.is_empty() {
+            v.push("shj".into());
+        }
+        v
+    }
+
     pub fn validate(&self) -> Vec<String> {
         let mut errs = Vec::new();
-        let root = Path::new(&self.root_dir);
-        if !self.root_dir.is_empty() && root.is_file() {
-            // 单文件模式：指向文件即合法
-        } else if self.root_dir.is_empty() || !root.is_dir() {
-            errs.push("扫描目录/文件不存在".to_string());
+        // 在线检索档不扫目录：**跳过扫描目录校验**（这里曾把「扫描目录/文件不存在」
+        // 放在 snquery 分支之前，导致在线查询点开始直接报这个错、根本跑不起来）
+        if self.work_mode != "snquery" {
+            let root = Path::new(&self.root_dir);
+            if !self.root_dir.is_empty() && root.is_file() {
+                // 单文件模式：指向文件即合法
+            } else if self.root_dir.is_empty() || !root.is_dir() {
+                errs.push("扫描目录/文件不存在".to_string());
+            }
         }
         if !(1..=64).contains(&self.threads) {
             errs.push("线程数需在 1~64 之间".to_string());
@@ -192,6 +281,37 @@ impl SearchConfig {
         if !(0..=100_000).contains(&self.cache_capacity_rows) {
             errs.push("缓存行数需在 0~100000 之间（0=不限）".to_string());
         }
+        if self.work_mode == "snquery" {
+            // 在线查询档：不扫目录，只校验「服务端 + 账号 + SN 清单」
+            if !self.shj_base_url.trim().starts_with("http://") {
+                errs.push(format!(
+                    "SHJ 服务端地址要以 http:// 开头（当前：{}）",
+                    if self.shj_base_url.trim().is_empty() { "(空)" } else { self.shj_base_url.trim() }
+                ));
+            }
+            if self.shj_username.trim().is_empty() {
+                errs.push("SHJ 登录账号不能为空".to_string());
+            }
+            if self.shj_password.is_empty() {
+                errs.push("SHJ 登录口令不能为空".to_string());
+            }
+            if crate::core::snquery::parse_sn_list(&self.shj_sn_list).is_empty() {
+                errs.push("检索词为空：填 SN / 批次号 / 工单号（逗号或换行分隔，支持 * 通配）".to_string());
+            }
+            if !(1..=10_000).contains(&self.shj_limit) {
+                errs.push("每次查询条数需在 1~10000 之间".to_string());
+            }
+            if self.shj_timeout_sec <= 0.0 || self.shj_timeout_sec > 600.0 {
+                errs.push("在线查询超时需在 0~600 秒之间".to_string());
+            }
+            if !["auto", "shj", "mes"].contains(&self.shj_auth_mode.as_str()) {
+                errs.push("认证方式需是 auto / shj / mes".to_string());
+            }
+            if !["test_data", "full_logs"].contains(&self.shj_data_type.as_str()) {
+                errs.push("数据类型需是 test_data（测试数据）/ full_logs（完整日志文件）".to_string());
+            }
+            return errs;
+        }
         if self.work_mode == "scan" {
             if self.keyword.trim().is_empty() {
                 errs.push("关键字不能为空".to_string());
@@ -203,13 +323,35 @@ impl SearchConfig {
                 errs.push("ASCII 编码无法匹配非 ASCII 关键字".to_string());
             }
         } else {
-            // 非扫描档：日志筛选回传 或 历史结果重传
-            if self.work_mode != "filter" && self.work_mode != "retry" {
+            // 非扫描档：日志解析 / 数据回传 / 历史结果重传（老档 filter 兼容）
+            let wm = self.work_mode.as_str();
+            if !["parse", "upload", "retry", "filter"].contains(&wm) {
                 errs.push("工作模式不合法".to_string());
             }
-            if self.enabled {
-                if !self.dry_run && self.secret_key.trim().is_empty() {
+            // 只有「真会回传」的档才校验回传参数：日志解析档不联网，secret_key 留空也能跑。
+            let uploads = self.is_upload_mode() || (wm == "filter" && self.enabled);
+            if uploads {
+                // 回传目标支持多选（逗号分隔）：intunehelper,shj
+                let targets = self.upload_target_list();
+                let is_shj = targets.iter().any(|t| t == "shj");
+                let shj_account_ok = is_shj
+                    && !self.shj_username.trim().is_empty()
+                    && !self.shj_password.is_empty();
+                if !self.dry_run && self.secret_key.trim().is_empty() && !shj_account_ok {
                     errs.push("正式回传需填写 SecretKey（dry-run 可留空）".to_string());
+                }
+                if targets.is_empty() {
+                    errs.push("回传目标至少选一个（视源客户服务器 / SHJ服务器）".to_string());
+                }
+                // SHJ 目标：服务端 + 账号（账号口令在 [shj] 段，与 SN 在线查询共用）
+                if is_shj {
+                    if !self.shj_base_url.trim().starts_with("http://") {
+                        errs.push("SHJ 回传的服务端地址要以 http:// 开头".to_string());
+                    }
+                    let has_account = !self.shj_username.trim().is_empty() && !self.shj_password.is_empty();
+                    if !has_account && self.secret_key.trim().is_empty() {
+                        errs.push("SHJ 回传需要 [shj] 账号口令（或直接填 SHJ 凭证 token）".to_string());
+                    }
                 }
                 if self.timeout_sec <= 0.0 {
                     errs.push("回传超时需大于 0 秒".to_string());
@@ -228,9 +370,14 @@ impl SearchConfig {
         errs
     }
 
-    /// 模板占位符决定 payload 走参数还是 stdin（对齐 Python：含 ~payload~ 走参数）
+    /// 模板占位符决定 payload 走参数还是 stdin（内含 ~payload~ 走参数；intunehelper 目标用）
     pub fn use_stdin(&self) -> bool {
         !self.args.contains("~payload~")
+    }
+
+    /// 数据回传档：解析 .log 后逐台回传（等于老「日志筛选 / 回传」的回传半边）
+    pub fn is_upload_mode(&self) -> bool {
+        self.work_mode == "upload"
     }
 
     /// 程序目录下的默认输出根

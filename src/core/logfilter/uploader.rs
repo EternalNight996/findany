@@ -12,9 +12,96 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 pub const ST_OK: &str = "ok";
+
+/// 多目标回传结果合并：任一失败→失败；有冲突→冲突；有已存在记录→已存在记录；全 dry-run→dry-run；否则成功。
+/// `error` 里带上失败目标名，界面上能看出是哪个服务器没通。
+pub fn merge_results(parts: &[(String, UploadResult)]) -> UploadResult {
+    if parts.is_empty() {
+        return UploadResult {
+            status: ST_FAIL.into(),
+            error: "没有可用的回传目标".into(),
+            ..Default::default()
+        };
+    }
+    if parts.len() == 1 {
+        return parts[0].1.clone();
+    }
+    let mut out = UploadResult::default();
+    let mut errs: Vec<String> = Vec::new();
+    let mut oks: Vec<String> = Vec::new();
+    let mut details: Vec<String> = Vec::new();
+    for (label, r) in parts {
+        out.attempts += r.attempts;
+        out.elapsed += r.elapsed;
+        if !r.detail.is_empty() {
+            details.push(format!("[{label}] {}", r.detail));
+        }
+        if r.status == ST_EXISTS {
+            oks.push(format!("{label}：已存在记录"));
+        } else if r.error.is_empty() {
+            oks.push(format!("{label}：{}", if r.resp_status.is_empty() { r.status.clone() } else { r.resp_status.clone() }));
+        } else {
+            errs.push(format!("{label}：{}", r.error));
+        }
+        if !r.request_id.is_empty() {
+            if !out.request_id.is_empty() {
+                out.request_id.push(';');
+            }
+            out.request_id.push_str(&r.request_id);
+        }
+    }
+    let any_fail = parts.iter().any(|(_, r)| r.status == ST_FAIL);
+    let any_conflict = parts.iter().any(|(_, r)| r.status == ST_CONFLICT);
+    let any_exists = parts.iter().any(|(_, r)| r.status == ST_EXISTS);
+    let all_dry = parts.iter().all(|(_, r)| r.status == ST_DRY_RUN);
+    out.status = if any_fail {
+        ST_FAIL.into()
+    } else if any_conflict {
+        ST_CONFLICT.into()
+    } else if any_exists {
+        ST_EXISTS.into()
+    } else if all_dry {
+        ST_DRY_RUN.into()
+    } else {
+        ST_OK.into()
+    };
+    out.resp_status = oks.join("；");
+    out.error = errs.join("；");
+    out.detail = details.join("︱");
+    out.exit_code = parts[0].1.exit_code;
+    out.payload_json = parts[0].1.payload_json.clone();
+    out
+}
 pub const ST_CONFLICT: &str = "conflict";
 pub const ST_FAIL: &str = "fail";
 pub const ST_DRY_RUN: &str = "dry_run";
+/// 过站质量拦截里的「该 SN 在该工站已有 pass 记录（重复过站）」：
+/// 平台返回 HTTP 300（CLI 退出码 12），但不是故障——界面按「已存在记录」黄色显示。
+pub const ST_EXISTS: &str = "exists";
+
+/// 判定一条平台/CLI 的拦截文案是不是「已有过站记录（重复过站）」。
+/// 规范 §4.3 原文：「…在工站 X 已有过站记录（…，记录 …）；重复过站已拦截 —— 如需重测请…删除原记录…」
+/// 其它 300（未映射 / 缺工站编码 / 未绑定 MES / 缺核心项）仍算「过站失败」。
+pub fn is_duplicate_station_block(msg: &str) -> bool {
+    msg.contains("已有过站记录") || msg.contains("已存在过站记录") || msg.contains("重复过站已拦截")
+}
+
+/// 界面「回传状态」三色口径：
+/// - `accepted` → **已过站**（绿：本次新写入过站记录）
+/// - `duplicate_accepted` → **已存在记录**（黄：该 SN 之前已上报，去重命中，未重复入库）
+/// - `exists`（质量拦截「已有过站记录」）→ **已存在记录**（黄：同工站已有 pass 记录，平台拦截不新增）
+/// - 冲突/失败 → **过站失败**（红）
+/// - dry-run → dry-run
+pub fn state_label(status: &str, resp_status: &str) -> &'static str {
+    match status {
+        ST_OK if resp_status == "duplicate_accepted" => "已存在记录",
+        ST_OK => "已过站",
+        ST_EXISTS => "已存在记录",
+        ST_CONFLICT | ST_FAIL => "过站失败",
+        ST_DRY_RUN => "dry-run",
+        _ => "",
+    }
+}
 
 pub const REQUIRED_FIELDS: [&str; 4] = ["serial_number", "product_key_id", "hardware_hash", "baseboard_product"];
 
@@ -25,6 +112,32 @@ pub fn default_field_map() -> Vec<(String, String)> {
         ("product_key_id", "product_key_id"),
         ("hardware_hash", "hardware_hash"),
         ("baseboard_product", "baseboard_product"),
+        // ↓ 2026-12-16：回传给观星台的「完整记录」所需字段（此前只有前 4 个，
+        //   导致平台侧缺批次/机型/耗时/测试项/日志 —— 业主口径：完整日志不能缺 OA3 测试项与解析）
+        ("test_duration_ms", "duration_ms"),
+        ("mo_lot_no", "mo_lot_no"),
+        ("station", "task_tag"),
+        ("project_version", "project_version"),
+        ("worker_no", "worker_no"),
+        ("apps_json", "apps_json"),
+        ("oa3_item_json", "oa3_item_json"),
+        ("log_file", "log_file"),
+        // OA3 解析字段（filter_result.xlsx 明细里的解析列）→ 随 payload 交给 SHJ CLI，
+        // 由 CLI 追加成 details.apps 里的「解析项」（保留原始测试项/核心项的同时把解析结果显示出来）
+        ("oa3_result", "oa3_result"),
+        ("product_key", "product_key"),
+        ("pk_state", "product_key_state"),
+        ("hash_len", "hardware_hash_len"),
+        ("hash_sha256", "hardware_hash_sha256"),
+        ("inject_start", "inject_start_at"),
+        ("inject_end", "inject_end_at"),
+        ("json_state", "json_state"),
+        ("json_res_value", "json_res_value"),
+        ("json_runtime_secs", "json_runtime_secs"),
+        ("oa3_log_path", "oa3_log_path"),
+        ("json_synthesized", "json_synthesized"),
+        // 日志原始「工位任务」（task_tag，如 FFT）：与 station_name 分开，解析项里要按原值展示
+        ("task_tag", "task_tag"),
     ]
     .iter()
     .map(|(a, b)| (a.to_string(), b.to_string()))
@@ -33,9 +146,13 @@ pub fn default_field_map() -> Vec<(String, String)> {
 
 #[derive(Debug, Clone)]
 pub struct UploadProfile {
+    /// 目标名（多选回传时用于日志与错误里区分「视源客户服务器 / SHJ服务器」）
+    pub target_label: String,
     pub cli_path: String,
     /// 占位符 ~key~ 仿 etest rkey
     pub args: String,
+    /// 额外占位符（如 ~base_url~）：服务端地址等「不是提取字段」的值
+    pub extra_vars: Vec<(String, String)>,
     /// false 时 payload 经 ~payload~ 传参
     pub use_stdin: bool,
     pub timeout_sec: f64,
@@ -44,6 +161,14 @@ pub struct UploadProfile {
     /// 退避基数：delay * 2^n
     pub retry_delay: f64,
     pub secret_key: String,
+    /// 强制 payload 里的 station（SHJ 目标配置了「工站名」时用；None = 取日志 task_tag）
+    pub station_override: Option<String>,
+    /// SHJ 工站码（details.legacy.station_code；空 = 不上报，平台不核对）
+    pub station_code: String,
+    /// 批次号兜底：日志里没有 mo_lot_no 时用配置值（SHJ 目标要批次）
+    pub lot_fallback: String,
+    /// 操作员兜底：日志里没有 worker_no 时用配置值（SHJ 目标要操作员）
+    pub operator_fallback: String,
     pub success_codes: Vec<i64>,
     pub conflict_codes: Vec<i64>,
     pub retry_codes: Vec<i64>,
@@ -54,13 +179,19 @@ pub struct UploadProfile {
 impl Default for UploadProfile {
     fn default() -> Self {
         Self {
+            target_label: String::new(),
             cli_path: String::new(),
             args: "upload --stdin --secret-key ~secret_key~".into(),
+            extra_vars: Vec::new(),
             use_stdin: true,
             timeout_sec: 60.0,
             max_retries: 3,
             retry_delay: 1.0,
             secret_key: String::new(),
+            station_override: None,
+            station_code: String::new(),
+            lot_fallback: String::new(),
+            operator_fallback: String::new(),
             success_codes: vec![0],
             conflict_codes: vec![12],
             retry_codes: vec![21],
@@ -82,6 +213,8 @@ pub struct UploadResult {
     pub payload_json: String,
     pub error: String,
     pub stdout: String,
+    /// 服务器返回的明细（record_id / log_status / log_note / message / 是否重复上报）
+    pub detail: String,
 }
 
 /// 按 field_map 组 payload；全部转字符串。
@@ -107,12 +240,39 @@ pub fn missing_fields(payload: &Map<String, Value>) -> Vec<String> {
         .collect()
 }
 
+/// 按「回传目标」的画像补齐 payload：
+/// - `station_override`：SHJ 目标配置的「工站名」（None 时保留日志 task_tag，由 CLI 决定 station_name）；
+/// - `station_code`：SHJ 目标配置的「工站码」（非空才上报，平台按映射核对）；
+/// - `lot_fallback` / `operator_fallback`：日志里没有批次号 / 操作员时用配置兜底（SHJ 记录需要这两项）。
+pub fn apply_payload_overrides(payload: &mut Map<String, Value>, profile: &UploadProfile) {
+    fn blank(v: Option<&Value>) -> bool {
+        v.and_then(|v| v.as_str()).map(|s| s.trim().is_empty()).unwrap_or(true)
+    }
+    if let Some(st) = profile.station_override.as_deref() {
+        if !st.trim().is_empty() {
+            payload.insert("station".into(), Value::String(st.trim().to_string()));
+        }
+    }
+    if !profile.station_code.trim().is_empty() {
+        payload.insert("station_code".into(), Value::String(profile.station_code.trim().to_string()));
+    }
+    if blank(payload.get("mo_lot_no")) && !profile.lot_fallback.trim().is_empty() {
+        payload.insert("mo_lot_no".into(), Value::String(profile.lot_fallback.trim().to_string()));
+    }
+    if blank(payload.get("worker_no")) && !profile.operator_fallback.trim().is_empty() {
+        payload.insert("worker_no".into(), Value::String(profile.operator_fallback.trim().to_string()));
+    }
+}
+
 /// 把 ~key~ 占位符渲染成实际参数。secret_key/payload 内置，其余查提取字段。
 pub fn render_args(args: &str, profile: &UploadProfile, payload_json: &str, fields: &Map<String, Value>) -> Vec<String> {
     let mut mapping: Vec<(String, String)> = vec![
         ("secret_key".into(), profile.secret_key.clone()),
         ("payload".into(), payload_json.to_string()),
     ];
+    for (k, v) in &profile.extra_vars {
+        mapping.push((k.clone(), v.clone()));
+    }
     for (k, v) in fields {
         mapping.push((k.clone(), match v {
             Value::String(s) => s.clone(),
@@ -171,36 +331,41 @@ pub fn tokenize(s: &str) -> Vec<String> {
     out
 }
 
-/// CLI 路径解析：显式路径 > 程序目录 > doc/devicehashupload（开发布局兜底）。
-pub fn resolve_cli(cli_path: &str, app_dir: &str) -> String {
+/// 按程序名解析回传程序（回传目标固定 SHJ：`shj-oa3-upload.exe`）。
+/// 顺序：显式路径 > 程序目录 > 程序目录/doc/{devicehashupload|shj-oa3-upload} > 向上 3 层找 doc/
+pub fn resolve_cli_named(cli_path: &str, app_dir: &str, exe: &str) -> String {
     if !cli_path.is_empty() && Path::new(cli_path).is_file() {
         return cli_path.to_string();
     }
+    let subdirs = ["devicehashupload", "shj-oa3-upload"];
     let mut cands: Vec<String> = Vec::new();
     if !app_dir.is_empty() {
-        cands.push(Path::new(app_dir).join("intunehelper_cli.exe").to_string_lossy().to_string());
-        cands.push(
-            Path::new(app_dir)
-                .join("doc")
-                .join("devicehashupload")
-                .join("intunehelper_cli.exe")
-                .to_string_lossy()
-                .to_string(),
-        );
+        let base = Path::new(app_dir);
+        cands.push(base.join(exe).to_string_lossy().to_string());
+        for sub in subdirs {
+            cands.push(base.join("doc").join(sub).join(exe).to_string_lossy().to_string());
+        }
+        cands.push(base.join("doc").join(exe).to_string_lossy().to_string());
     }
-    for c in cands {
-        if Path::new(&c).is_file() {
-            return c;
+    for c in &cands {
+        if Path::new(c).is_file() {
+            return c.clone();
         }
     }
     // 开发布局再向上找几层：`cargo run` 时程序目录是 `<仓库>/target/debug`，
-    // 仓库里的 doc/devicehashupload/intunehelper_cli.exe 就在上两层。
+    // 仓库里的 doc/... 就在上两层。
     if !app_dir.is_empty() {
         let mut cur = Path::new(app_dir);
         for _ in 0..3 {
             let Some(up) = cur.parent() else { break };
             cur = up;
-            let cand = cur.join("doc").join("devicehashupload").join("intunehelper_cli.exe");
+            for sub in subdirs {
+                let cand = cur.join("doc").join(sub).join(exe);
+                if cand.is_file() {
+                    return cand.to_string_lossy().to_string();
+                }
+            }
+            let cand = cur.join("doc").join(exe);
             if cand.is_file() {
                 return cand.to_string_lossy().to_string();
             }
@@ -336,7 +501,8 @@ pub fn run_upload(
     on_log: &dyn Fn(&str, &str),
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> UploadResult {
-    let payload = build_payload(fields, &profile.field_map);
+    let mut payload = build_payload(fields, &profile.field_map);
+    apply_payload_overrides(&mut payload, profile);
     let miss = missing_fields(&payload);
     let payload_json = serde_json::to_string(&payload).unwrap_or_default();
     let mut res = UploadResult { status: ST_FAIL.into(), payload_json: payload_json.clone(), ..Default::default() };
@@ -388,6 +554,30 @@ pub fn run_upload(
         let resp = parse_stdout_json(&stdout);
         res.resp_status = resp.as_ref().and_then(|v| v.get("status")).map(val_str).unwrap_or_default();
         res.request_id = resp.as_ref().and_then(|v| v.get("request_id")).map(val_str).unwrap_or_default();
+        // 明细：表格悬浮显示（accepted=新写入；duplicate_accepted=该 SN 之前已上报，幂等去重）
+        {
+            let f = |k: &str| resp.as_ref().and_then(|v| v.get(k)).map(val_str).unwrap_or_default();
+            let mut detail = match res.resp_status.as_str() {
+                "accepted" => "已过站（新写入记录）".to_string(),
+                "duplicate_accepted" => "已存在记录（该 SN 之前已上报，去重命中，未重复入库）".to_string(),
+                _ => String::new(),
+            };
+            for (k, label) in [
+                ("record_id", "记录ID"),
+                ("log_status", "服务器日志状态"),
+                ("log_note", "服务器备注"),
+                ("message", "消息"),
+            ] {
+                let val = f(k);
+                if !val.is_empty() {
+                    if !detail.is_empty() {
+                        detail.push_str("；");
+                    }
+                    detail.push_str(&format!("{label}：{val}"));
+                }
+            }
+            res.detail = detail;
+        }
 
         match rc {
             Some(code) if profile.success_codes.contains(&code) => {
@@ -411,8 +601,26 @@ pub fn run_upload(
                 break;
             }
             Some(code) if profile.conflict_codes.contains(&code) => {
-                res.status = ST_CONFLICT.into();
-                res.error = format!("记录冲突(退出码 {code})，转人工：保留 request_id");
+                // 规范 v1.1 §4：过站质量拦截 = HTTP 300 → CLI 退出码 12（终态，不重试）。
+                // CLI 最后一行 JSON 的 message 就是平台给的原文（【过站拦截】…），必须原样展示给产线。
+                let msg = resp
+                    .as_ref()
+                    .and_then(|v| v.get("message").or_else(|| v.get("error")))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                // §4.3「该 SN 在该工站已有过站记录」不是故障，是「已存在记录」（黄）；
+                // 其它拦截（未映射 / 缺编码 / 未绑定 MES / 缺核心项）才是「过站失败」（红）。
+                res.status = if is_duplicate_station_block(&msg) { ST_EXISTS.into() } else { ST_CONFLICT.into() };
+                res.error = if msg.is_empty() {
+                    format!("记录冲突(退出码 {code})，转人工：保留 request_id")
+                } else {
+                    msg
+                };
+                if res.detail.is_empty() {
+                    res.detail = res.error.clone();
+                }
                 break;
             }
             Some(code) if profile.retry_codes.contains(&code) && attempt < max_try => {
@@ -453,5 +661,86 @@ fn val_str(v: &Value) -> String {
         Value::String(s) => s.clone(),
         Value::Null => String::new(),
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn fields(v: Value) -> Map<String, Value> {
+        v.as_object().cloned().unwrap_or_default()
+    }
+
+    /// 显式 station_override（旧行为，可选）会覆盖站点；批次 / 操作员缺失时用配置兜底
+    #[test]
+    fn shj_target_forces_station_and_falls_back_lot_operator() {
+        let p = UploadProfile {
+            station_override: Some("OA3".into()),
+            lot_fallback: "LOT-CFG".into(),
+            operator_fallback: "OP-CFG".into(),
+            ..Default::default()
+        };
+        let f = fields(json!({
+            "sn": "SN-1", "product_key_id": "K", "hardware_hash": "H",
+            "baseboard_product": "B", "task_tag": "FFT"
+        }));
+        let mut payload = build_payload(&f, &p.field_map);
+        apply_payload_overrides(&mut payload, &p);
+        assert_eq!(payload.get("station"), Some(&json!("OA3")), "站点要固定 OA3（不能带成 FFT）");
+        assert_eq!(payload.get("mo_lot_no"), Some(&json!("LOT-CFG")), "批次号兜底");
+        assert_eq!(payload.get("worker_no"), Some(&json!("OP-CFG")), "操作员兜底");
+    }
+
+    /// 规范 v1.1：不动 station 时，上报工站取日志自己的「工位任务」（task_tag，如 FFT），
+    /// 这样才命中平台的「工站 → MES 连接映射」（OA3/IFT/FFT/BFT…）
+    #[test]
+    fn station_defaults_to_log_task_tag() {
+        let p = UploadProfile {
+            station_override: None,
+            ..Default::default()
+        };
+        let f = fields(json!({
+            "sn": "SN-3", "product_key_id": "K", "hardware_hash": "H",
+            "baseboard_product": "B", "task_tag": "FFT"
+        }));
+        let mut payload = build_payload(&f, &p.field_map);
+        apply_payload_overrides(&mut payload, &p);
+        assert_eq!(payload.get("station"), Some(&json!("FFT")), "工站取日志 task_tag，不再钉死 OA3");
+    }
+
+    /// 日志里已经有批次 / 操作员时，兜底值不许覆盖真实值
+    #[test]
+    fn log_values_win_over_fallbacks() {
+        let p = UploadProfile {
+            station_override: Some("OA3".into()),
+            lot_fallback: "LOT-CFG".into(),
+            operator_fallback: "OP-CFG".into(),
+            ..Default::default()
+        };
+        let f = fields(json!({
+            "sn": "SN-2", "mo_lot_no": "LOT-LOG", "worker_no": "OP-LOG", "task_tag": "OA3"
+        }));
+        let mut payload = build_payload(&f, &p.field_map);
+        apply_payload_overrides(&mut payload, &p);
+        assert_eq!(payload.get("mo_lot_no"), Some(&json!("LOT-LOG")));
+        assert_eq!(payload.get("worker_no"), Some(&json!("OP-LOG")));
+    }
+
+    /// SHJ 目标参数模板：~base_url~ / ~secret_key~ 必须被渲染，站点参数带 OA3
+    #[test]
+    fn shj_args_render_base_and_secret() {
+        let p = UploadProfile {
+            args: "upload --stdin --secret-key ~secret_key~ --base ~base_url~ --station OA3".into(),
+            secret_key: "u:p".into(),
+            extra_vars: vec![("base_url".into(), "http://10.0.0.9:18081".into())],
+            ..Default::default()
+        };
+        let args = render_args(&p.args, &p, "{}", &Map::new());
+        assert_eq!(
+            args,
+            vec!["upload", "--stdin", "--secret-key", "u:p", "--base", "http://10.0.0.9:18081", "--station", "OA3"]
+        );
     }
 }

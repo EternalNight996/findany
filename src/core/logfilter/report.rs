@@ -53,7 +53,7 @@ fn s(row: &Row, key: &str) -> String {
     }
 }
 
-// 统一模板：36 列固定集合，按 6 组逻辑排序（识别→设备→网络→OA3→原始→结果）。
+// 统一模板：42 列固定集合，按 6 组逻辑排序（识别→设备→网络→OA3→原始→结果→测试项/解析项）。
 // 导出时「整列全空自动隐藏」——模板统一，视图按批次自适应。
 /// 明细列的**表头 → 字段名**映射。
 /// 对外公开：从历史 `filter_result.xlsx` 重传时要靠它把 Excel 表头反查成字段名
@@ -83,6 +83,10 @@ pub fn detail_cols() -> Vec<(&'static str, &'static str)> {
         ("提取状态", "extract_state"),
         ("回传状态", "upload_state"), ("退出码", "upload_code"), ("request_id", "request_id"),
         ("回传错误", "upload_error"),
+        // 测试项数据（过站上报用）：历史结果重传读回后原样进 details.apps / details.oa3.summary_item
+        ("测试耗时ms", "duration_ms"), ("测试项明细", "apps_json"), ("OA3汇总项", "oa3_item_json"),
+        // 解析项（随记录上传 details.apps 的「OA3 解析字段」用；重传时从 xlsx 读回）
+        ("JSON耗时s", "json_runtime_secs"), ("OA3日志路径", "oa3_log_path"), ("OA3汇总项合成", "json_synthesized"),
     ]
 }
 
@@ -165,8 +169,12 @@ fn oa3_core() -> Vec<(&'static str, &'static str)> {
     vec![("ProductKeyID", "product_key_id"), ("PKState", "product_key_state"), ("ProductKey", "product_key")]
 }
 fn raw() -> Vec<(&'static str, &'static str)> {
+    // 2026-12-16：补「OA3 耗时 / 日志路径 / 是否合成」——业主口径要能一眼看出
+    // 这条 OA3 的解析是日志原文写的还是按 opts 合成的，以及它对应哪个日志文件。
     vec![("批次号", "mo_lot_no"), ("工位任务", "task_tag"), ("JSON状态", "json_state"),
-         ("JSON res_value", "json_res_value"), ("项目版本", "project_version")]
+         ("JSON res_value", "json_res_value"), ("JSON耗时s", "json_runtime_secs"),
+         ("OA3日志路径", "oa3_log_path"), ("OA3汇总项合成", "json_synthesized"),
+         ("项目版本", "project_version")]
 }
 fn result_cols() -> Vec<(&'static str, &'static str)> {
     vec![("提取状态", "extract_state"), ("回传状态", "upload_state"), ("退出码", "upload_code"),
@@ -323,6 +331,23 @@ pub fn export_filter_excel(path: &str, rows: &[Row], summary_text: &[(&str, Stri
             let ws2 = book.new_sheet(&name).map_err(|e| anyhow::anyhow!("新建 sheet 失败: {e:?}"))?;
             write_sheet(ws2, &cols, &type_rows);
         }
+    }
+    write_summary_sheet(&mut book, summary_text)?;
+    umya_spreadsheet::writer::xlsx::write(&book, path).map_err(|e| anyhow::anyhow!("写 Excel 失败: {e:?}"))?;
+    Ok(path.to_string())
+}
+
+/// **SN 在线查询**产物：`在线查询` 明细 sheet + 摘要。
+///
+/// 列定义来自 `core::snquery::sn_cols()`（界面表格与 Excel 同一张表，改列只改那一处）；
+/// 与筛选的 36 列日志模板分开 —— 那边是 OA3 注入字段，这边是「测过没有、过没过、哪站、什么时候」。
+pub fn export_sn_excel(path: &str, rows: &[Row], summary_text: &[(&str, String)]) -> anyhow::Result<String> {
+    let mut book = umya_spreadsheet::new_file();
+    {
+        let ws = book.get_sheet_mut(&0).unwrap();
+        ws.set_name("在线查询");
+        let cols = crate::core::snquery::sn_cols();
+        write_sheet(ws, &cols, rows);
     }
     write_summary_sheet(&mut book, summary_text)?;
     umya_spreadsheet::writer::xlsx::write(&book, path).map_err(|e| anyhow::anyhow!("写 Excel 失败: {e:?}"))?;

@@ -10,7 +10,7 @@
 
 use super::engine::{FilterEvent, FilterHandle, FilterOutcome, FilterSummary};
 use super::report;
-use super::uploader::{run_upload, UploadProfile};
+use super::uploader::{run_upload, UploadProfile, ST_CONFLICT, ST_DRY_RUN, ST_EXISTS, ST_FAIL, ST_OK};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::path::Path;
@@ -26,10 +26,11 @@ use std::sync::Arc;
 pub fn spawn_retry(
     root_dir: String,
     out_dir: String,
-    profile: UploadProfile,
+    profiles: Vec<UploadProfile>,
     dry_run: bool,
     tx: SyncSender<FilterEvent>,
 ) -> Arc<FilterHandle> {
+    let profile = profiles.first().cloned().unwrap_or_default();
     let handle = Arc::new(FilterHandle::default());
     let h = handle.clone();
     std::thread::spawn(move || {
@@ -139,12 +140,53 @@ pub fn spawn_retry(
                         let mut updates: Vec<(u32, Map<String, Value>)> = Vec::new();
                         let (mut ok, mut fail, mut conflict, mut dry) = (0usize, 0usize, 0usize, 0usize);
                         for r in sheet.rows.iter().filter(|r| ready.contains(&r.excel_row)) {
-                            let fields = retry_one(&profile, r, dry_run, &|_, _| {});
+                            // 多选目标：同一台依次发给每个目标；任一失败即整体失败
+                            let mut statuses: Vec<String> = Vec::new();
+                            let mut merged: Option<Map<String, Value>> = None;
+                            let mut errs: Vec<String> = Vec::new();
+                            let targets_n = profiles.len().max(1);
+                            let _ = targets_n;
+                            for p in &profiles {
+                                let f = retry_one(p, r, dry_run, &|_, _| {});
+                                let st = f.get("_status").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                if st != ST_OK && st != ST_DRY_RUN && st != ST_CONFLICT && st != ST_EXISTS && st != ST_SKIP {
+                                    let e = f
+                                        .get("upload_error")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_string();
+                                    if !e.is_empty() {
+                                        errs.push(format!("{}：{}", p.target_label, e));
+                                    }
+                                }
+                                statuses.push(st);
+                                if merged.is_none() {
+                                    merged = Some(f);
+                                }
+                            }
+                            let mut fields = merged.unwrap_or_default();
+                            let final_status = if statuses.iter().any(|s| s == ST_FAIL) {
+                                ST_FAIL.to_string()
+                            } else if statuses.iter().any(|s| s == ST_CONFLICT) {
+                                ST_CONFLICT.to_string()
+                            } else if statuses.iter().any(|s| s == ST_EXISTS) {
+                                ST_EXISTS.to_string()
+                            } else if !statuses.is_empty() && statuses.iter().all(|s| s == ST_DRY_RUN) {
+                                ST_DRY_RUN.to_string()
+                            } else if !statuses.is_empty() && statuses.iter().all(|s| s == ST_SKIP) {
+                                ST_SKIP.to_string()
+                            } else {
+                                ST_OK.to_string()
+                            };
+                            fields.insert("_status".into(), Value::String(final_status));
+                            if !errs.is_empty() {
+                                fields.insert("upload_error".into(), Value::String(errs.join("；")));
+                            }
                             // **逐台实时计数**：每回传完一台就更新 handle 的原子，
                             // 界面上的「回传成功 / 冲突 / 失败」运行中就能一秒一变
                             //（以前只累计到结束时的 summary，跑的时候一直显示 0）。
                             match fields.get("_status").and_then(|v| v.as_str()).unwrap_or("") {
-                                super::uploader::ST_OK => {
+                                super::uploader::ST_OK | super::uploader::ST_EXISTS => {
                                     ok += 1;
                                     h.upload_ok.fetch_add(1, Ordering::Relaxed);
                                 }
@@ -257,13 +299,8 @@ pub fn spawn_retry(
     handle
 }
 
-/// 「回传状态」列的取值（写回时报错口径与此一致）
-pub const ST_UPLOAD_OK: &str = "成功";
-pub const ST_UPLOAD_CONFLICT: &str = "冲突(人工)";
-pub const ST_UPLOAD_FAIL: &str = "失败";
 /// 不满足回传条件的行写进 xlsx「回传状态」的值（原因写在「回传错误」列）
 pub const ST_SKIP: &str = "跳过";
-pub const ST_UPLOAD_DRY: &str = "dry-run";
 
 /// 一条来自历史 Excel 的数据行
 #[derive(Debug, Clone, Default)]
@@ -378,6 +415,77 @@ fn row_fields(row: &HistRow) -> Map<String, Value> {
         .unwrap_or_else(|| row.fields.clone())
 }
 
+/// 历史结果重传：保证 OA3 行带上「测试项数据」。
+///
+/// - 新产物 `filter_result.xlsx` 的「明细」已带 `apps_json` / `oa3_item_json`（及 `duration_ms`）→ 原样使用；
+/// - 老产物没有这两列：用表里已有的 OA3 列（JSON状态 / JSON res_value / OA3日志路径）合成 OA3 汇总项，
+///   作为测试项上传（平台若配了核心项，缺哪些项由平台的 300 文案列明）；
+/// - 非 OA3 判型的行不硬塞 OA3 项。
+pub fn ensure_test_items(fields: &mut Map<String, Value>) {
+    let get = |f: &Map<String, Value>, k: &str| {
+        f.get(k).and_then(|v| v.as_str()).map(|s| s.trim().to_string()).unwrap_or_default()
+    };
+    let apps_raw = get(fields, "apps_json");
+    let oa3_raw = get(fields, "oa3_item_json");
+    let mut apps: Vec<Value> = if apps_raw.is_empty() {
+        Vec::new()
+    } else {
+        serde_json::from_str::<Value>(&apps_raw)
+            .ok()
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default()
+    };
+    let mut oa3: Option<Value> = if oa3_raw.is_empty() {
+        None
+    } else {
+        serde_json::from_str::<Value>(&oa3_raw).ok().filter(|v| v.is_object())
+    };
+    if oa3.is_none() {
+        oa3 = apps
+            .iter()
+            .find(|a| a.get("app_tag").and_then(|v| v.as_str()) == Some("OA3"))
+            .cloned();
+    }
+    if oa3.is_none() {
+        let dt = get(fields, "detected_type");
+        if !dt.to_ascii_uppercase().contains("OA3") {
+            return;
+        }
+        let json_state = get(fields, "json_state");
+        let oa3_result = get(fields, "oa3_result");
+        let state = if !json_state.is_empty() {
+            json_state
+        } else if oa3_result.to_ascii_uppercase().contains("FAIL") {
+            "Fail".to_string()
+        } else if !oa3_result.is_empty() {
+            "Pass".to_string()
+        } else {
+            String::new()
+        };
+        let res_value = get(fields, "json_res_value");
+        let value = get(fields, "oa3_log_path");
+        let mut m = Map::new();
+        m.insert("app_tag".into(), Value::String("OA3".into()));
+        if !state.is_empty() {
+            m.insert("state".into(), Value::String(state));
+        }
+        if !res_value.is_empty() {
+            m.insert("res_value".into(), Value::String(res_value));
+        }
+        if !value.is_empty() {
+            m.insert("value".into(), Value::String(value));
+        }
+        m.insert("synthesized".into(), Value::Bool(true));
+        oa3 = Some(Value::Object(m));
+    }
+    let Some(oa3_item) = oa3 else { return };
+    // apps 里保证有且只有一条 OA3，且放在最前（与 CLI 口径一致）
+    apps.retain(|a| a.get("app_tag").and_then(|v| v.as_str()) != Some("OA3"));
+    apps.insert(0, oa3_item.clone());
+    fields.insert("apps_json".into(), Value::String(serde_json::to_string(&apps).unwrap_or_default()));
+    fields.insert("oa3_item_json".into(), Value::String(serde_json::to_string(&oa3_item).unwrap_or_default()));
+}
+
 /// **递归**收集目录下所有 findany 产出的 `filter_result.xlsx`。
 ///
 /// 场景：输出根下是一堆批次目录（`<out>/2026-09-23_10-00/filter_result.xlsx`），
@@ -453,6 +561,22 @@ pub fn read_history(path: &str) -> anyhow::Result<HistSheet> {
         .ok_or_else(|| anyhow::anyhow!("xlsx 里没有可读的 sheet"))?;
     let sheet_name = ws.get_name().to_string();
     let header_col = header_map(ws);
+    // 原始日志目录：xlsx「摘要」sheet 记了「扫描目录」（=解析时的 source root），
+    // 旧产物没有 log_dir 列时靠它 + rel_path 找原始 .log，重传时才能把日志一起上传。
+    let scan_root = {
+        let mut root = String::new();
+        if let Some(sws) = book.get_sheet_by_name("摘要") {
+            let maxr = sws.get_highest_row();
+            for r in 1..=maxr {
+                let k = sws.get_value((1u32, r)).to_string();
+                if k.trim() == "扫描目录" {
+                    root = sws.get_value((2u32, r)).to_string().trim().to_string();
+                    break;
+                }
+            }
+        }
+        root
+    };
     anyhow::ensure!(
         !header_col.is_empty(),
         "表头一行没认出任何已知列 —— 请选 findany 产出的 filter_result.xlsx（「明细」表）"
@@ -472,6 +596,37 @@ pub fn read_history(path: &str) -> anyhow::Result<HistSheet> {
         if all_empty {
             continue; // 空行跳过（Excel 常见的尾部空行）
         }
+        // 定位原始 .log：供重传时 --log-dir 使用（找不到则明细里 log_status=missing，不阻断记录上报）
+        if let Some(lf) = fields.get("log_file").and_then(|v| v.as_str()).map(|s| s.trim().to_string()) {
+            if !lf.is_empty() {
+                let rel = fields.get("rel_path").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                let mut cands: Vec<std::path::PathBuf> = Vec::new();
+                if !scan_root.is_empty() {
+                    let root = Path::new(&scan_root);
+                    if !rel.is_empty() {
+                        cands.push(root.join(&rel));
+                    }
+                    cands.push(root.join(&lf));
+                }
+                if let Some(parent) = Path::new(path).parent() {
+                    if !rel.is_empty() {
+                        cands.push(parent.join("logs").join(&rel));
+                    }
+                    cands.push(parent.join("logs").join(&lf));
+                    if !rel.is_empty() {
+                        cands.push(parent.join(&rel));
+                    }
+                }
+                if let Some(found) = cands.into_iter().find(|p| p.is_file()) {
+                    if let Some(par) = found.parent() {
+                        fields.insert("log_dir".into(), Value::String(par.to_string_lossy().to_string()));
+                    }
+                    if let Some(name) = found.file_name() {
+                        fields.insert("log_file".into(), Value::String(name.to_string_lossy().to_string()));
+                    }
+                }
+            }
+        }
         rows.push(HistRow { excel_row: r, fields });
     }
     Ok(HistSheet { sheet_name, header_col, rows })
@@ -479,7 +634,10 @@ pub fn read_history(path: &str) -> anyhow::Result<HistSheet> {
 
 /// 重传一台：**复用统一回传**（组包/重试/超时/判定全同一套），返回写回该行的字段
 pub fn retry_one(profile: &UploadProfile, row: &HistRow, dry_run: bool, on_log: &dyn Fn(&str, &str)) -> Map<String, Value> {
-    let fields = row_fields(row);
+    let mut fields = row_fields(row);
+    // 规范 v1.1：回传类型 OA3 → 过站上报要带「测试项数据」（details.apps + OA3 汇总项）。
+    // 新产物 filter_result.xlsx 的「明细」已带 apps_json / oa3_item_json；老产物没有这两列时按表内 OA3 列合成。
+    ensure_test_items(&mut fields);
     let res = run_upload(profile, &fields, dry_run, on_log, None);
     // 缺 OA3 必需字段（product_key_id / hardware_hash / baseboard_product）= 这批日志本来就不是
     // OA3 判型（例如 e-autotest 提取出来只有 ProductKey）—— 重传再多次也缺，记成「跳过(缺字段)」，
@@ -487,14 +645,13 @@ pub fn retry_one(profile: &UploadProfile, row: &HistRow, dry_run: bool, on_log: 
     let no_fields = res.status == super::uploader::ST_FAIL && res.error.starts_with("字段不全");
     let mut out = Map::new();
     let state = if no_fields {
-        ST_SKIP
+        ST_SKIP.to_string()
     } else {
-        match res.status.as_str() {
-            super::uploader::ST_OK => ST_UPLOAD_OK,
-            super::uploader::ST_CONFLICT => ST_UPLOAD_CONFLICT,
-            super::uploader::ST_FAIL => ST_UPLOAD_FAIL,
-            super::uploader::ST_DRY_RUN => ST_UPLOAD_DRY,
-            other => other,
+        let lbl = super::uploader::state_label(&res.status, &res.resp_status);
+        if lbl.is_empty() {
+            res.status.clone()
+        } else {
+            lbl.to_string()
         }
     };
     out.insert("upload_state".into(), Value::String(state.into()));
@@ -502,6 +659,16 @@ pub fn retry_one(profile: &UploadProfile, row: &HistRow, dry_run: bool, on_log: 
     out.insert("request_id".into(), Value::String(res.request_id.clone()));
     out.insert("resp_status".into(), Value::String(res.resp_status.clone()));
     out.insert("upload_error".into(), Value::String(res.error.clone()));
+    let detail = if !res.detail.is_empty() {
+        res.detail.clone()
+    } else if !res.error.is_empty() {
+        res.error.clone()
+    } else if res.status == super::uploader::ST_DRY_RUN {
+        "dry-run：只组包校验，未调用回传程序".into()
+    } else {
+        String::new()
+    };
+    out.insert("upload_detail".into(), Value::String(detail));
     out.insert("upload_attempts".into(), Value::String(if res.attempts > 0 { res.attempts.to_string() } else { String::new() }));
     out.insert("upload_elapsed".into(), Value::String(res.elapsed.to_string()));
     // 供调用方做统计（不进 Excel）

@@ -20,7 +20,10 @@
 // Windows 分配器换成 mimalloc：系统默认分配器不把空闲内存还给 OS，表现为
 // 「跑完一轮后内存降不回去」（实测 89MB 起步、峰值 800MB、结束后停在 453MB）。
 // mimalloc 会定期 purge 空闲页，结束后工作集能真正回落。
-#[cfg(windows)]
+//
+// 走 feature 开关：libmimalloc-sys 是 C 源码（要 MSVC 的 cl.exe）。编译机 C 工具链坏掉时
+// 可以 `cargo build --no-default-features` 先把 Rust 侧跑通；**正式交付包必须带默认 feature**。
+#[cfg(all(windows, feature = "mimalloc-alloc"))]
 #[global_allocator]
 static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -303,12 +306,12 @@ fn run_uitest() -> bool {
         println!("[uitest] 重传表回归 OK：窗口 {w:.0}x{h:.0} 渲染无 panic");
     }
 
-    // 左侧面板宽度回归：360 / 420 / 680 三档 × 三种模式（扫描 / 筛选 / 重传）都不许超出面板宽度。
+    // 左侧面板宽度回归：360 / 420 / 680 三档 × 四种模式（扫描 / 筛选 / 重传 / SN 在线查询）都不许超出面板宽度。
     // 踩过的坑：①「CLI 路径」输入框吃掉全部宽度，把右边的「…」选文件按钮顶出面板；
     //          ②「自动运行」标题+提示一行放不下，把整张卡片右边界顶出去（右边到顶）。
     let mut panel_ok = true;
     for w in [360.0f32, 440.0, 680.0] {
-        for m in ["scan", "filter", "retry"] {
+        for m in ["scan", "parse", "upload", "retry", "snquery"] {
             let mut app_cfg = core::config::SearchConfig::default();
             app_cfg.work_mode = m.to_string();
             let mut app = ui::app::FindanyApp::new(app_cfg, std::path::PathBuf::from("."), String::new(), false);
@@ -338,6 +341,16 @@ fn run_uitest() -> bool {
         }
     }
 
+    // 「配置」窗口渲染回归（未登录 / 已登录两种状态都不许 panic）
+    ui::app::render_config_window_probe();
+    println!("[uitest] 配置窗口渲染 OK（未登录 / 已登录）");
+    // 登录态全局：切五个模式都不能要求重新登录
+    if !ui::app::mode_switch_keeps_login_probe() {
+        println!("[uitest] FAIL 切模式后登录态丢失（被要求重新登录）");
+        std::process::exit(1);
+    }
+    println!("[uitest] 切模式保持登录态 OK");
+
     // 切模式时左侧栏数据必须按模式独立（改一个不覆盖另一个）
     {
         let mut app = ui::app::FindanyApp::new(
@@ -347,16 +360,17 @@ fn run_uitest() -> bool {
             false,
         );
         let seen = ui::app::mode_switch_probe(&mut app);
-        let ok = seen.len() == 4
+        let ok = seen.len() == 5
             && seen[0] == "D:/edited-scan"
-            && seen[1] == "D:/edited-filter"
-            && seen[2] == "D:/edited-retry"
-            && seen[3] == "rows_scan=0_filter=2";
+            && seen[1] == "D:/edited-parse"
+            && seen[2] == "D:/edited-upload"
+            && seen[3] == "D:/edited-retry"
+            && seen[4] == "rows_scan=0_parse=2";
         if !ok {
             panel_ok = false;
         }
         println!(
-            "[uitest] 三模式隔离（配置 + 结果表）：{}{}",
+            "[uitest] 五模式隔离（配置 + 结果表）：{}{}",
             seen.join(" / "),
             if ok { "" } else { "  <- FAIL（串模式了）" }
         );
@@ -527,6 +541,96 @@ fn scan_pipe_cfg(root: &str, out: &str, keyword: &str, threads: i64) -> core::lo
 }
 
 /// 自检（无 GUI）：findany --selftest <日志目录>
+/// 自检用的 mock SHJ 服务端（`--selftest` 专用）：只回 `-n` 个请求就退。
+///
+/// 为什么要 mock：真服务端不一定在本机跑，而「登录 → 按 SN 查 → 汇总」这条链必须有可重复的断言。
+/// 只实现 SDK 用到的三条路径：登录、按 SN 查（已测 / 未测 / 500 失败各一）。
+fn spawn_mock_shj(n: usize) -> (String, std::thread::JoinHandle<()>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("mock bind");
+    let addr = listener.local_addr().expect("mock addr");
+    let h = std::thread::spawn(move || {
+        for _ in 0..n {
+            let Ok((mut s, _)) = listener.accept() else { return };
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match s.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(k) => {
+                        raw.extend_from_slice(&buf[..k]);
+                        if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let req = String::from_utf8_lossy(&raw).to_string();
+            let path = req.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("").to_string();
+            let (code, body) = if path.starts_with("/api/auth/shj-login") || path.starts_with("/api/auth/mes-login") {
+                (
+                    200u16,
+                    r#"{"token":"shj_mock_token","user":{"id":"u1","username":"mock","roles":["read_only"],"source":"local","account_type":"shj"}}"#
+                        .to_string(),
+                )
+            } else if path.starts_with("/api/pass-query/record/") && path.ends_with("/log") {
+                // 完整日志下载（原始 .log 文本）
+                (200, "MOCK OA3 LOG\nSN:PASS\n".to_string())
+            } else if path.starts_with("/api/pass-query/combined") {
+                // 按 sn= / order_no= 的值给记录：命中 SN/批次都返回 2 条；SN-NONE 返回空；其余 500
+                let qv = path.split('?').nth(1).unwrap_or("");
+                let kw = qv
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix("sn=").or_else(|| kv.strip_prefix("order_no=")))
+                    .unwrap_or("");
+                if kw.contains("SN-FOUND") || kw.contains("HEG-") {
+                    (
+                        200,
+                        r#"{"source":"shj","empty_query":false,"shj":{"record_count":2,"total":2,"passed":2,"failed":0,
+                            "limit":50,"offset":0,"records":[
+                              {"id":"rec-bft","sn_code":"SN-FOUND","station_name":"BFT","test_result":"pass",
+                               "test_duration_ms":1200,"created_at":"2026-12-16T12:00:00+08:00",
+                               "plan_version":"MOCK::BFT::v1","lot_no":"LOT-MOCK","model_code":"MOCK-1",
+                               "test_platform":"e-autotest_v1.2.2","test_account":"cd","account_nickname":"陈工"},
+                              {"id":"rec-fft","sn_code":"SN-FOUND","station_name":"FFT","test_result":"pass",
+                               "test_duration_ms":900,"created_at":"2026-12-16T12:05:00+08:00",
+                               "plan_version":"MOCK::FFT::v1","lot_no":"LOT-MOCK","model_code":"MOCK-1",
+                               "test_platform":"e-autotest_v1.2.2","test_account":"cd"}]}}"#
+                            .to_string(),
+                    )
+                } else if kw.contains("SN-NONE") {
+                    (
+                        200,
+                        r#"{"source":"shj","empty_query":false,"shj":{"record_count":0,"total":0,"passed":0,"failed":0,"records":[]}}"#
+                            .to_string(),
+                    )
+                } else {
+                    (500, r#"{"error":"mock 查询失败"}"#.to_string())
+                }
+            } else if path.starts_with("/api/client/sn-results") {
+                (
+                    200,
+                    r#"{"sn":"SN-FOUND","sn_base":"SN-FOUND","found":true,
+                        "summary":{"total":1,"passed":1,"failed":0,"pass_rate":100.0},
+                        "stations":[],"records":[]}"#
+                        .to_string(),
+                )
+            } else {
+                (404, r#"{"error":"mock 无此接口"}"#.to_string())
+            };
+            let resp = format!(
+                "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = s.write_all(resp.as_bytes());
+            let _ = s.flush();
+        }
+    });
+    (format!("http://{addr}"), h)
+}
+
 fn run_selftest(dir: &str) -> i32 {
     let mut pass = 0usize;
     let mut fail = 0usize;
@@ -579,6 +683,195 @@ fn run_selftest(dir: &str) -> i32 {
             &format!("throttle={} max_files={} prio={}", back.throttle_ms, back.max_files, back.process_priority),
         );
         check("文件名搜索框往返一致", back.name_filter == "MT71", &back.name_filter);
+        // 回传目标（两个服务器并存）+ SHJ 的批次/操作员兜底：必须原样往返，且校验口径正确
+        cfg.upload_target = "shj".into();
+        cfg.upload_operator = "OP-1".into();
+        cfg.upload_lot = "LOT-1".into();
+        let _ = core::logfilter::autoconfig::save_config(&tmp, &cfg);
+        let back_up = core::logfilter::autoconfig::load_config(&tmp);
+        check(
+            "回传目标往返一致(shj + 批次/操作员兜底)",
+            back_up.upload_target == "shj" && back_up.upload_operator == "OP-1" && back_up.upload_lot == "LOT-1",
+            &format!("{}/{}/{}", back_up.upload_target, back_up.upload_operator, back_up.upload_lot),
+        );
+        {
+            // SHJ 目标：没 [shj] 账号也没凭证 → 正式回传要拦；给了账号就放行
+            let mut q = back_up.clone();
+            q.work_mode = "upload".into();
+            q.root_dir = ".".into();
+            q.dry_run = false;
+            q.secret_key.clear();
+            q.shj_username.clear();
+            q.shj_password.clear();
+            let errs = q.validate();
+            check("shj 回传缺账号被拦", errs.iter().any(|e| e.contains("SHJ 回传需要")), &errs.join("；"));
+            q.shj_username = "u".into();
+            q.shj_password = "p".into();
+            let errs2 = q.validate();
+            check("shj 回传有账号放行", errs2.is_empty(), &errs2.join("；"));
+            // 两个回传目标都合法；手改错的 target 回落到 shj
+            let mut up2 = back_up.clone();
+            up2.upload_target = "intunehelper".into();
+            let _ = core::logfilter::autoconfig::save_config(&tmp, &up2);
+            let back_up2 = core::logfilter::autoconfig::load_config(&tmp);
+            check("回传目标 intunehelper 往返一致", back_up2.upload_target == "intunehelper", &back_up2.upload_target);
+            let legacy_up = std::env::temp_dir().join("findany-selftest-up-target.toml");
+            std::fs::write(&legacy_up, "[upload]\ntarget = \"bogus\"\n[run]\nwork_mode = \"upload\"\n").unwrap();
+            let lc = core::logfilter::autoconfig::load_config(&legacy_up);
+            check("非法回传目标 → shj", lc.upload_target == "shj", &lc.upload_target);
+            let _ = std::fs::remove_file(&legacy_up);
+            // 多选回传目标：逗号分隔 → 每个目标一份画像；合并结果任一失败即失败
+            let mut multi = back_up.clone();
+            multi.upload_target = "intunehelper,shj".into();
+            let ps = core::auto_run::build_upload_profiles(&multi, ".");
+            check(
+                "多选回传目标建两份画像",
+                ps.len() == 2
+                    && ps.iter().any(|p| p.target_label == "视源客户服务器")
+                    && ps.iter().any(|p| p.target_label == "SHJ服务器"),
+                &format!("{:?}", ps.iter().map(|p| p.target_label.clone()).collect::<Vec<_>>()),
+            );
+            use core::logfilter::uploader::{merge_results, UploadResult, ST_FAIL, ST_OK};
+            let ok_r = UploadResult {
+                status: ST_OK.into(),
+                resp_status: "accepted".into(),
+                ..Default::default()
+            };
+            let bad_r = UploadResult {
+                status: ST_FAIL.into(),
+                error: "连接失败".into(),
+                ..Default::default()
+            };
+            let merged = merge_results(&[("视源客户服务器".into(), ok_r.clone()), ("SHJ服务器".into(), bad_r)]);
+            check(
+                "多目标合并：任一失败即失败",
+                merged.status == ST_FAIL && merged.error.contains("SHJ服务器"),
+                &format!("status={} err={}", merged.status, merged.error),
+            );
+            let merged_ok = merge_results(&[("视源客户服务器".into(), ok_r.clone()), ("SHJ服务器".into(), ok_r)]);
+            check("多目标合并：都成功即成功", merged_ok.status == ST_OK, &merged_ok.status);
+            // 回传状态三色口径：accepted=已过站（绿）/ duplicate_accepted=已存在记录（黄）/ 失败=过站失败（红）
+            use core::logfilter::uploader::state_label;
+            check("回传状态：新写入=已过站", state_label("ok", "accepted") == "已过站", state_label("ok", "accepted"));
+            check(
+                "回传状态：重复上报=已存在记录",
+                state_label("ok", "duplicate_accepted") == "已存在记录",
+                state_label("ok", "duplicate_accepted"),
+            );
+            check("回传状态：失败=过站失败", state_label("fail", "") == "过站失败", state_label("fail", ""));
+            check("回传状态：dry-run", state_label("dry_run", "") == "dry-run", state_label("dry_run", ""));
+            // 规范 §4.3 的「已有过站记录」质量拦截（300）：不是故障，显示「已存在记录」（黄）
+            {
+                use core::logfilter::uploader::{is_duplicate_station_block, ST_EXISTS};
+                let dup_msg = "过站质量拦截：【过站拦截】SN SN-1 在工站 FFT 已有过站记录（2026-12-14 16:39:29，记录 65da6958）；重复过站已拦截 —— 如需重测请在「测试查询」删除原记录后再上报";
+                let other_msg = "过站质量拦截：【过站拦截】工站 IFT 缺少核心测试项：MCU模块校验（共缺 1 项，本次上报 0 项）";
+                check("重复过站拦截识别为已存在记录", is_duplicate_station_block(dup_msg), dup_msg);
+                check("缺核心项拦截仍是过站失败", !is_duplicate_station_block(other_msg), other_msg);
+                check(
+                    "回传状态：重复过站拦截=已存在记录",
+                    state_label(ST_EXISTS, "fail") == "已存在记录",
+                    state_label(ST_EXISTS, "fail"),
+                );
+            }
+            // 数据回传要把原始 .log 一起传：SHJ 画像参数里必须带 --log-dir（engine 逐台填目录）
+            let mut shj_cfg = back_up.clone();
+            shj_cfg.upload_target = "shj".into();
+            // 默认配置：工站 OA3 / 工站码 SHJ001（清空才跟随日志 task_tag / 不上报工站码）
+            {
+                let dflt = core::config::SearchConfig::default();
+                check(
+                    "默认工站 OA3 / 工站码 SHJ001",
+                    dflt.upload_station_name == "OA3" && dflt.upload_station_code == "SHJ001",
+                    &format!("{} / {}", dflt.upload_station_name, dflt.upload_station_code),
+                );
+            }
+            shj_cfg.upload_station_name.clear();
+            shj_cfg.upload_station_code.clear();
+            let sp = core::auto_run::build_upload_profiles(&shj_cfg, ".");
+            check(
+                "SHJ 画像带 --log-dir（上传原始日志）",
+                sp.len() == 1 && sp[0].args.contains("--log-dir ~log_dir~"),
+                &sp.first().map(|p| p.args.clone()).unwrap_or_default(),
+            );
+            // 规范 v1.1：工站不再钉死 OA3（要命中平台「工站 → MES 连接映射」），取日志 task_tag
+            check(
+                "SHJ 画像不钉死工站（取日志 task_tag）",
+                sp.len() == 1 && sp[0].station_override.is_none(),
+                &format!("{:?}", sp.first().and_then(|p| p.station_override.clone())),
+            );
+            // 配置了工站名 / 工站码：画像带上 override 与 station_code，payload 里能落到 station / station_code
+            let mut st_cfg = shj_cfg.clone();
+            st_cfg.upload_station_name = "OA3".into();
+            st_cfg.upload_station_code = "ZS222".into();
+            let stp = core::auto_run::build_upload_profiles(&st_cfg, ".");
+            let mut st_fields = serde_json::Map::new();
+            st_fields.insert("sn".into(), serde_json::Value::String("SN-1".into()));
+            st_fields.insert("task_tag".into(), serde_json::Value::String("FFT".into()));
+            let mut st_payload = core::logfilter::uploader::build_payload(&st_fields, &stp[0].field_map);
+            core::logfilter::uploader::apply_payload_overrides(&mut st_payload, &stp[0]);
+            check(
+                "SHJ 工站名配置生效（覆盖日志 task_tag）",
+                stp.len() == 1
+                    && stp[0].station_override.as_deref() == Some("OA3")
+                    && st_payload.get("station").and_then(|v| v.as_str()) == Some("OA3"),
+                &format!("override={:?} station={:?}", stp.first().and_then(|p| p.station_override.clone()), st_payload.get("station")),
+            );
+            check(
+                "SHJ 工站码配置生效（details.legacy.station_code）",
+                stp.len() == 1
+                    && stp[0].station_code == "ZS222"
+                    && st_payload.get("station_code").and_then(|v| v.as_str()) == Some("ZS222"),
+                &format!("station_code={:?} payload={:?}", stp.first().map(|p| p.station_code.clone()), st_payload.get("station_code")),
+            );
+            // 工站名/工站码留空：不覆盖、不上报
+            let mut st_empty = shj_cfg.clone();
+            st_empty.upload_station_name.clear();
+            st_empty.upload_station_code.clear();
+            let ep = core::auto_run::build_upload_profiles(&st_empty, ".");
+            let mut e_payload = core::logfilter::uploader::build_payload(&st_fields, &ep[0].field_map);
+            core::logfilter::uploader::apply_payload_overrides(&mut e_payload, &ep[0]);
+            check(
+                "SHJ 工站留空=跟随日志且不上报工站码",
+                ep.len() == 1
+                    && ep[0].station_override.is_none()
+                    && ep[0].station_code.is_empty()
+                    && e_payload.get("station").and_then(|v| v.as_str()) == Some("FFT")
+                    && e_payload.get("station_code").is_none(),
+                &format!("station={:?} code={:?}", e_payload.get("station"), e_payload.get("station_code")),
+            );
+            // 「登录一次」只替换 SHJ 画像的凭证，不能把视源客户服务器的 SecretKey 覆盖掉
+            let mut both = back_up.clone();
+            both.upload_target = "intunehelper,shj".into();
+            both.secret_key = "intune-secret".into();
+            let mut both_rcfg = core::auto_run::filter_cfg_from_cfg(&both, ".");
+            core::auto_run::apply_shj_token(&mut both_rcfg, "shj_token_x");
+            check(
+                "登录一次只替换 SHJ 目标凭证",
+                both_rcfg
+                    .profiles
+                    .iter()
+                    .any(|p| p.target_label == "SHJ服务器" && p.secret_key == "shj_token_x")
+                    && both_rcfg
+                        .profiles
+                        .iter()
+                        .any(|p| p.target_label == "视源客户服务器" && p.secret_key == "intune-secret"),
+                &format!(
+                    "{:?}",
+                    both_rcfg
+                        .profiles
+                        .iter()
+                        .map(|p| (p.target_label.clone(), p.secret_key.clone()))
+                        .collect::<Vec<_>>()
+                ),
+            );
+            // 幂等命中的判定：服务端记录时间早于本次运行 → 已存在记录（不是新增）
+            check(
+                "旧记录判定（幂等命中）",
+                core::logfilter::engine::upload_ts_is_old("2020-01-01T00:00:00+00:00")
+                    && !core::logfilter::engine::upload_ts_is_old(&chrono::Utc::now().to_rfc3339()),
+                "旧时间应判旧、当前时间应判新",
+            );
+        }
         // 工作模式（界面）：写进配置 -> 下次启动直接进这个模式。
         // retry 曾经漏在允许列表外（保存配置会报「工作模式不合法」），这里连校验一起锁住。
         cfg.work_mode = "retry".into();
@@ -587,41 +880,81 @@ fn run_selftest(dir: &str) -> i32 {
         let back_retry = core::logfilter::autoconfig::load_config(&tmp);
         check("工作模式往返一致(retry)", back_retry.work_mode == "retry", &back_retry.work_mode);
         check("retry 模式通过校验", back_retry.validate().is_empty(), &back_retry.validate().join("；"));
-        // 三个模式的模版：左侧栏数据（含扫描目标目录）**按模式独立**，改一个不动另一个
+        // 五个模式的模版：左侧栏数据（含扫描目标目录）**按模式独立**，改一个不动另一个
         {
             let mut scan = cfg.clone();
             scan.work_mode = "scan".into();
             scan.root_dir = "D:/scan-root".into();
             scan.keyword = "SCAN-KW".into();
-            let mut filt = cfg.clone();
-            filt.work_mode = "filter".into();
-            filt.root_dir = "D:/filter-root".into();
-            filt.keyword = "FILTER-KW".into();
+            let mut parse = cfg.clone();
+            parse.work_mode = "parse".into();
+            parse.root_dir = "D:/parse-root".into();
+            parse.keyword = "PARSE-KW".into();
+            parse.enabled = false;
+            let mut up = cfg.clone();
+            up.work_mode = "upload".into();
+            up.root_dir = "D:/upload-root".into();
+            up.keyword = "UPLOAD-KW".into();
+            up.enabled = true;
             let mut ret = cfg.clone();
             ret.work_mode = "retry".into();
             ret.root_dir = "D:/retry-root".into();
             ret.keyword = "RETRY-KW".into();
-            let modes = [scan, filt.clone(), ret];
-            let _ = core::logfilter::autoconfig::save_config_all(&tmp, &filt, &modes);
+            let mut snq = cfg.clone();
+            snq.work_mode = "snquery".into();
+            snq.root_dir = "D:/snquery-root".into();
+            snq.keyword = "SNQUERY-KW".into();
+            let modes = [scan, parse.clone(), up, ret, snq];
+            let _ = core::logfilter::autoconfig::save_config_all(&tmp, &parse, &modes);
             let back_modes = core::logfilter::autoconfig::load_mode_configs(&tmp);
             check(
-                "三模式目录各自独立",
+                "五模式目录各自独立",
                 back_modes[0].root_dir == "D:/scan-root"
-                    && back_modes[1].root_dir == "D:/filter-root"
-                    && back_modes[2].root_dir == "D:/retry-root",
-                &format!("{}/{}/{}", back_modes[0].root_dir, back_modes[1].root_dir, back_modes[2].root_dir),
+                    && back_modes[1].root_dir == "D:/parse-root"
+                    && back_modes[2].root_dir == "D:/upload-root"
+                    && back_modes[3].root_dir == "D:/retry-root"
+                    && back_modes[4].root_dir == "D:/snquery-root",
+                &format!(
+                    "{}/{}/{}/{}/{}",
+                    back_modes[0].root_dir, back_modes[1].root_dir, back_modes[2].root_dir,
+                    back_modes[3].root_dir, back_modes[4].root_dir
+                ),
             );
             check(
-                "三模式搜索条件各自独立",
-                back_modes[0].keyword == "SCAN-KW" && back_modes[1].keyword == "FILTER-KW" && back_modes[2].keyword == "RETRY-KW",
-                &format!("{}/{}/{}", back_modes[0].keyword, back_modes[1].keyword, back_modes[2].keyword),
+                "五模式搜索条件各自独立",
+                back_modes[0].keyword == "SCAN-KW"
+                    && back_modes[1].keyword == "PARSE-KW"
+                    && back_modes[2].keyword == "UPLOAD-KW"
+                    && back_modes[3].keyword == "RETRY-KW"
+                    && back_modes[4].keyword == "SNQUERY-KW",
+                &format!(
+                    "{}/{}/{}/{}/{}",
+                    back_modes[0].keyword, back_modes[1].keyword, back_modes[2].keyword,
+                    back_modes[3].keyword, back_modes[4].keyword
+                ),
+            );
+            check(
+                "解析档永不回传 / 回传档必然回传",
+                !back_modes[1].enabled && back_modes[2].enabled,
+                &format!("parse.enabled={} upload.enabled={}", back_modes[1].enabled, back_modes[2].enabled),
             );
             let top = core::logfilter::autoconfig::load_config(&tmp);
             check(
                 "顶层段 = 当前模式镜像",
-                top.root_dir == "D:/filter-root" && top.work_mode == "filter",
+                top.root_dir == "D:/parse-root" && top.work_mode == "parse",
                 &format!("{} / {}", top.root_dir, top.work_mode),
             );
+            // 老档迁移：work_mode = "filter" 要按当时是否开了回传拆成 upload / parse
+            let legacy_on = std::env::temp_dir().join("findany-selftest-legacy-on.toml");
+            let legacy_off = std::env::temp_dir().join("findany-selftest-legacy-off.toml");
+            std::fs::write(&legacy_on, "[filter]\nroot_dir = '.'\n[upload]\nenabled = true\n[run]\nwork_mode = \"filter\"\n").unwrap();
+            std::fs::write(&legacy_off, "[filter]\nroot_dir = '.'\n[upload]\nenabled = false\n[run]\nwork_mode = \"filter\"\n").unwrap();
+            let on = core::logfilter::autoconfig::load_config(&legacy_on);
+            let off = core::logfilter::autoconfig::load_config(&legacy_off);
+            check("老档 filter(开回传) → upload", on.work_mode == "upload", &on.work_mode);
+            check("老档 filter(没开回传) → parse", off.work_mode == "parse", &off.work_mode);
+            let _ = std::fs::remove_file(&legacy_on);
+            let _ = std::fs::remove_file(&legacy_off);
         }
         let text = std::fs::read_to_string(&tmp).unwrap_or_default();
         check("保留模板注释", text.contains("# 改 true：启动即自动"), "");
@@ -637,11 +970,11 @@ fn run_selftest(dir: &str) -> i32 {
         let after = std::fs::read_to_string(&mini).unwrap_or_default();
         check("老档加载不回写文件（原文一字未动）", before == after, "文件被改写了");
         check("老档原值生效", healed.root_dir == ".", &healed.root_dir);
-        // 老档没有 [modes.*] 段：三个模式先都回落到顶层那份（之后各自独立演化）
+        // 老档没有 [modes.*] 段：五个模式先都回落到顶层那份（之后各自独立演化）
         let old_modes = core::logfilter::autoconfig::load_mode_configs(&mini);
         check(
-            "老档三模式回落到顶层",
-            old_modes.iter().all(|c| c.root_dir == ".") && old_modes[0].work_mode == "scan" && old_modes[2].work_mode == "retry",
+            "老档五模式回落到顶层",
+            old_modes.iter().all(|c| c.root_dir == ".") && old_modes[0].work_mode == "scan" && old_modes[3].work_mode == "retry",
             &format!("{}/{}/{}", old_modes[0].root_dir, old_modes[1].root_dir, old_modes[2].root_dir),
         );
         check(
@@ -649,6 +982,187 @@ fn run_selftest(dir: &str) -> i32 {
             healed.threads == core::config::SearchConfig::default().threads,
             &healed.threads.to_string(),
         );
+        // [shj] 在线查询配置：8 个受管键必须原样往返（漏一个就是「界面填了、保存后不生效」）
+        {
+            let mut q = cfg.clone();
+            q.work_mode = "snquery".into();
+            q.shj_base_url = "http://10.0.0.9:18081".into();
+            q.shj_username = "thirdparty_ro".into();
+            q.shj_password = "p@ss".into();
+            q.shj_auth_mode = "mes".into();
+            q.shj_sn_list = "SN-A\nSN-B".into();
+            q.shj_platform = "e-autotest".into();
+            q.shj_station = "IFT".into();
+            q.shj_data_type = "full_logs".into();
+            q.shj_auto_export = false;
+            q.shj_limit = 80;
+            q.shj_timeout_sec = 7.0;
+            q.shj_offline_ok = true;
+            let _ = core::logfilter::autoconfig::save_config(&tmp, &q);
+            let back = core::logfilter::autoconfig::load_config(&tmp);
+            check(
+                "[shj] 配置往返一致",
+                back.shj_base_url == "http://10.0.0.9:18081"
+                    && back.shj_username == "thirdparty_ro"
+                    && back.shj_password == "p@ss"
+                    && back.shj_auth_mode == "mes"
+                    && back.shj_sn_list == "SN-A\nSN-B"
+                    && back.shj_platform == "e-autotest"
+                    && back.shj_station == "IFT"
+                    && back.shj_data_type == "full_logs"
+                    && !back.shj_auto_export
+                    && back.shj_limit == 80
+                    && (back.shj_timeout_sec - 7.0).abs() < 1e-6
+                    && back.shj_offline_ok,
+                &format!(
+                    "{} {} {} {}/{} 多行={} {}",
+                    back.shj_base_url,
+                    back.shj_username,
+                    back.shj_auth_mode,
+                    back.shj_limit,
+                    back.shj_timeout_sec,
+                    back.shj_sn_list.contains('\n'),
+                    back.shj_offline_ok
+                ),
+            );
+            check("snquery 模式通过校验", back.validate().is_empty(), &back.validate().join("；"));
+            // 在线检索不扫目录：root_dir 留空也必须能开始（曾因「扫描目录/文件不存在」把在线查询整个挡住）
+            let mut no_root = back.clone();
+            no_root.root_dir.clear();
+            let errs_nr = no_root.validate();
+            check("在线检索不需要扫描目录", errs_nr.is_empty(), &errs_nr.join("；"));
+            // 空 SN 清单 / 空口令 / https 地址：必须在开跑前拦住（否则白等一轮才发现）
+            let mut bad = q.clone();
+            bad.shj_sn_list = "  \n ".into();
+            check("空 SN 清单被拦", !bad.validate().is_empty(), "未拦住");
+            let mut bad2 = q.clone();
+            bad2.shj_password.clear();
+            check("空口令被拦", !bad2.validate().is_empty(), "未拦住");
+            let mut bad3 = q.clone();
+            bad3.shj_base_url = "https://x".into();
+            check("https 地址被拦", !bad3.validate().is_empty(), "未拦住");
+            let mut bad4 = q.clone();
+            bad4.shj_data_type = "xml".into();
+            check("非法数据类型被拦", !bad4.validate().is_empty(), "未拦住");
+            // 存完 [shj] 之后把配置恢复成筛选档，后面的检查照旧
+            let _ = core::logfilter::autoconfig::save_config(&tmp, &cfg);
+        }
+
+        // SHJ 客户端：本地 mock 服务端跑一遍「登录 → 检索（SN/批次/工单）→ 记录数组 → 汇总结论」
+        {
+            let (base, _h) = spawn_mock_shj(24);
+            let q = core::snquery::SnQueryCfg {
+                base_url: base.clone(),
+                username: "mock".into(),
+                password: "mock".into(),
+                auth_mode: "auto".into(),
+                token: None,
+                // 同一台出现两次：每台都算一次检索（不代表去重失败）
+                keywords: vec!["SN-FOUND".into(), "SN-NONE".into(), "SN-ERR".into(), "SN-FOUND".into()],
+                platform: String::new(),
+                station: String::new(),
+                data_type: core::snquery::DATA_TEST.into(),
+                out_dir: std::env::temp_dir().join("findany-selftest-snquery").to_string_lossy().to_string(),
+                limit: 50,
+                timeout_sec: 5.0,
+            };
+            let mut c = core::snquery::SnClient::new(&q.base_url, std::time::Duration::from_secs(5)).unwrap();
+            let li = c.login("mock", "mock", "auto");
+            check(
+                "SHJ 登录（mock）",
+                li.as_ref().map(|i| !i.token.is_empty()).unwrap_or(false),
+                &format!("{:?}", li.err()),
+            );
+            let found = c.combined("SN-FOUND", 50);
+            check(
+                "按 SN 查过站记录（mock）",
+                found
+                    .as_ref()
+                    .map(|r| r.record_count() == 2 && r.records().len() == 2 && r.records()[0].station_name == "BFT")
+                    .unwrap_or(false),
+                &format!("{:?}", found.err()),
+            );
+            let batch = c.combined("HEG-YKCBU2606074801", 50);
+            check(
+                "按批次/工单查（mock，* 通配也走这里）",
+                batch.as_ref().map(|r| r.record_count() == 2).unwrap_or(false),
+                &format!("{:?}", batch.err()),
+            );
+            // 配置界面登录一次 → 带 token 直接查（不再调用登录接口）
+            let c2 = core::snquery::SnClient::with_token(&q.base_url, "shj_mock_token", std::time::Duration::from_secs(5)).unwrap();
+            let via_token = c2.combined("SN-FOUND", 50);
+            check(
+                "带登录态不重复登录（mock）",
+                via_token.as_ref().map(|r| r.record_count() == 2).unwrap_or(false),
+                &format!("{:?}", via_token.err()),
+            );
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let mut rows = Vec::new();
+            {
+                // 「配置」登录后：run 直接用登录态（日志里应出现「登录态有效」）
+                let logs = std::sync::Mutex::new(Vec::<String>::new());
+                let mut q4 = q.clone();
+                q4.keywords = vec!["SN-FOUND".into()];
+                q4.token = Some("shj_mock_token".into());
+                let out4 = core::snquery::run(
+                    &q4,
+                    &cancel,
+                    &|_, m| logs.lock().unwrap().push(m.to_string()),
+                    &|_, _, _, _| {},
+                    &mut |_| {},
+                );
+                check(
+                    "检索使用配置登录态（mock）",
+                    out4.records == 2 && logs.lock().unwrap().iter().any(|m| m.contains("登录态有效")),
+                    &format!("records={} logs={:?}", out4.records, logs.lock().unwrap()),
+                );
+            }
+            let out = core::snquery::run(&q, &cancel, &|_, _| {}, &|_, _, _, _| {}, &mut |r| rows.push(r.clone()));
+            check(
+                "批量检索汇总正确（mock）",
+                out.keywords == 4 && out.records == 4 && out.sns == 1 && out.missing == 1 && out.errors == 1 && rows.len() == 6,
+                &format!(
+                    "kw={} rec={} sns={} missing={} errors={} rows={}",
+                    out.keywords, out.records, out.sns, out.missing, out.errors, rows.len()
+                ),
+            );
+            check("有查询失败时默认判 FAIL", !core::snquery::verdict(&out, false).1, "");
+            check("offline_ok 时查询失败不判 FAIL", core::snquery::verdict(&out, true).1, "");
+            // 失败原因必须进结论（否则界面只剩「查询失败 1」，看不出是登录错还是接口错）
+            check(
+                "失败原因写进结论",
+                out.error_note.contains("mock 查询失败") && core::snquery::verdict(&out, false).0.contains("mock 查询失败"),
+                &format!("note={} verdict={}", out.error_note, core::snquery::verdict(&out, false).0),
+            );
+            // 测试平台过滤：mock 记录都是 e-autotest，按 hg-autotest 过滤后一条不剩
+            let mut q2 = q.clone();
+            q2.keywords = vec!["HEG-YKCBU2606074801".into()];
+            q2.platform = "hg-autotest".into();
+            let out2 = core::snquery::run(&q2, &cancel, &|_, _| {}, &|_, _, _, _| {}, &mut |_| {});
+            check("测试平台过滤生效", out2.records == 0 && out2.missing == 1, &format!("rec={} missing={}", out2.records, out2.missing));
+            // 工站过滤：只留 FFT
+            let mut q2b = q2.clone();
+            q2b.platform.clear();
+            q2b.station = "FFT".into();
+            let out2b = core::snquery::run(&q2b, &cancel, &|_, _| {}, &|_, _, _, _| {}, &mut |_| {});
+            check("工站过滤生效", out2b.records == 1 && out2b.passed == 1, &format!("rec={}", out2b.records));
+            // 数据类型 = 完整日志文件：逐条下载原始 .log 到 <批次>/logs/
+            let dir = std::env::temp_dir().join("findany-selftest-snlog");
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut q3 = q.clone();
+            q3.keywords = vec!["SN-FOUND".into()];
+            q3.data_type = core::snquery::DATA_LOG.into();
+            q3.out_dir = dir.to_string_lossy().to_string();
+            let out3 = core::snquery::run(&q3, &cancel, &|_, _| {}, &|_, _, _, _| {}, &mut |_| {});
+            let logs_dir = std::path::Path::new(&out3.batch_dir).join("logs");
+            let files = std::fs::read_dir(&logs_dir).map(|d| d.count()).unwrap_or(0);
+            check(
+                "完整日志文件下载（mock）",
+                out3.logs_ok == 2 && files == 2,
+                &format!("logs_ok={} files={} dir={}", out3.logs_ok, files, logs_dir.display()),
+            );
+        }
+
         // run.auto_start 决定「启动后自动运行」：老档缺这一键时必须落到默认值
         check(
             "auto_start 往返一致",
@@ -1144,7 +1658,25 @@ fn run_selftest(dir: &str) -> i32 {
             rows.push(m);
         }
         // 用**正式导出路径**造 xlsx：列模板与实际产物逐字一致（否则读回映射对不上）
+        // 测试项数据也要随 xlsx 导出（回传类型 OA3 → 过站上报 details.apps / OA3 汇总项）
+        rows[0].insert("duration_ms".into(), serde_json::Value::String("51340".into()));
+        rows[0].insert(
+            "apps_json".into(),
+            serde_json::Value::String(
+                "[{\"app_tag\":\"OA3\",\"state\":\"Pass\",\"res_value\":\"Send station:PASS\"},{\"app_tag\":\"BIOS版本校验\",\"state\":\"Pass\"}]".into(),
+            ),
+        );
+        rows[0].insert(
+            "oa3_item_json".into(),
+            serde_json::Value::String("{\"app_tag\":\"OA3\",\"state\":\"Pass\",\"res_value\":\"Send station:PASS\"}".into()),
+        );
+        // 解析字段（xlsx 解析列）也要能从重传读回并交给 CLI 追加成 details.apps 的解析项
+        rows[0].insert("product_key_state".into(), serde_json::Value::String("3".into()));
+        rows[0].insert("product_key".into(), serde_json::Value::String("PK-STR".into()));
+        rows[0].insert("hardware_hash_len".into(), serde_json::Value::String("4000".into()));
         let summary_text: Vec<(&str, String)> = vec![("扫描目录", dir.to_string_lossy().to_string())];
+        // 摘要里「扫描目录」+ 明细 rel_path 要能找回原始 .log（重传时 --log-dir 用）
+        let _ = std::fs::write(dir.join("f0.log"), b"dummy log");
         let exported = core::logfilter::report::export_filter_excel(&xlsx, &rows, &summary_text).is_ok();
         check("历史重传：造出 xlsx", exported && std::path::Path::new(&xlsx).is_file(), &xlsx);
 
@@ -1154,6 +1686,44 @@ fn run_selftest(dir: &str) -> i32 {
             sheet.as_ref().map(|s| s.rows.len()).unwrap_or(0) >= 4,
             &format!("rows={:?}", sheet.as_ref().map(|s| s.rows.len())),
         );
+        {
+            let mut item_row = sheet
+                .as_ref()
+                .and_then(|s| s.rows.iter().find(|r| r.fields.get("sn").and_then(|v| v.as_str()) == Some("SN0")))
+                .map(|r| r.fields.clone())
+                .unwrap_or_default();
+            retry::ensure_test_items(&mut item_row);
+            let apps_rt = item_row.get("apps_json").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let oa3_rt = item_row.get("oa3_item_json").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            check(
+                "历史重传：filter_result.xlsx 读回测试项数据",
+                apps_rt.contains("BIOS版本校验") && oa3_rt.contains("Send station:PASS"),
+                &format!("apps={} oa3={}", apps_rt, oa3_rt),
+            );
+            check(
+                "历史重传：读回 OA3 解析字段（PKState/ProductKey/Hash长度）",
+                item_row.get("product_key_state").and_then(|v| v.as_str()) == Some("3")
+                    && item_row.get("product_key").and_then(|v| v.as_str()) == Some("PK-STR")
+                    && item_row.get("hardware_hash_len").and_then(|v| v.as_str()) == Some("4000"),
+                &format!("{:?} {:?} {:?}", item_row.get("product_key_state"), item_row.get("product_key"), item_row.get("hardware_hash_len")),
+            );
+            let mut old_fields = serde_json::Map::new();
+            old_fields.insert("detected_type".into(), serde_json::Value::String("etest(OA3)".into()));
+            old_fields.insert("json_state".into(), serde_json::Value::String("Pass".into()));
+            old_fields.insert("json_res_value".into(), serde_json::Value::String("Send station:PASS".into()));
+            retry::ensure_test_items(&mut old_fields);
+            let old_oa3 = old_fields.get("oa3_item_json").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            check(
+                "老 xlsx：OA3 测试项由表内列合成",
+                old_oa3.contains("\"app_tag\":\"OA3\"") && old_oa3.contains("Send station:PASS"),
+                &old_oa3,
+            );
+            check(
+                "历史重传：从摘要扫描目录找回原始日志目录",
+                item_row.get("log_dir").and_then(|v| v.as_str()).map(|s| s == dir.to_string_lossy()).unwrap_or(false),
+                &format!("{:?}", item_row.get("log_dir")),
+            );
+        }
         let (targets, skipped) = sheet
             .as_ref()
             .map(|s| retry::retry_targets(&core::logfilter::uploader::UploadProfile::default(), s))
@@ -1389,7 +1959,7 @@ fn run_selftest(dir: &str) -> i32 {
         let h = retry::spawn_retry(
             src.to_string_lossy().to_string(),
             out.to_string_lossy().to_string(),
-            profile,
+            vec![profile],
             true, // dry-run：不调 CLI
             tx,
         );
@@ -1426,34 +1996,34 @@ fn run_selftest(dir: &str) -> i32 {
             .map(|s| s.rows.iter().map(retry::prev_state).collect())
             .unwrap_or_default();
         check("重传模式：写回后状态=dry-run", states.iter().any(|s| s == "dry-run"), &format!("{states:?}"));
-        // 回传 CLI 兜底：留空时按程序目录找 intunehelper_cli.exe。
-        // 历史重传曾经没走这个解析 → 一开跑就是「CLI 不存在」，整批全失败。
+        // 回传程序兜底：留空时按程序目录找 shj-oa3-upload.exe。
+        // 历史重传曾经没走这个解析 → 一开跑就是「程序不存在」，整批全失败。
         {
             let cdir = std::env::temp_dir().join("findany-selftest-cli");
             let _ = std::fs::remove_dir_all(&cdir);
             std::fs::create_dir_all(&cdir).unwrap();
-            let fake = cdir.join("intunehelper_cli.exe");
+            let fake = cdir.join("shj-oa3-upload.exe");
             std::fs::write(&fake, b"stub").unwrap();
             let mut c = core::config::SearchConfig::default();
             c.cli_path = String::new();
             let fc = core::auto_run::filter_cfg_from_cfg(&c, &cdir.to_string_lossy());
             check(
-                "回传 CLI 留空按程序目录兜底",
+                "回传程序留空按程序目录兜底",
                 fc.profile.cli_path == fake.to_string_lossy(),
                 &fc.profile.cli_path,
             );
             c.cli_path = fake.to_string_lossy().to_string();
             let fc2 = core::auto_run::filter_cfg_from_cfg(&c, &cdir.to_string_lossy());
-            check("回传 CLI 显式路径优先", fc2.profile.cli_path == fake.to_string_lossy(), &fc2.profile.cli_path);
-            // cargo run 的开发布局：程序目录是 <仓库>/target/debug，要能向上找到 doc/devicehashupload
+            check("回传程序显式路径优先", fc2.profile.cli_path == fake.to_string_lossy(), &fc2.profile.cli_path);
+            // cargo run 的开发布局：程序目录是 <仓库>/target/debug，要能向上找到 doc/shj-oa3-upload
             let dev = cdir.join("dev");
             let deep = dev.join("target").join("debug");
             std::fs::create_dir_all(&deep).unwrap();
-            let dev_cli = dev.join("doc").join("devicehashupload").join("intunehelper_cli.exe");
+            let dev_cli = dev.join("doc").join("shj-oa3-upload").join("shj-oa3-upload.exe");
             std::fs::create_dir_all(dev_cli.parent().unwrap()).unwrap();
             std::fs::write(&dev_cli, b"stub").unwrap();
-            let got = core::logfilter::uploader::resolve_cli("", &deep.to_string_lossy());
-            check("回传 CLI 开发布局向上兜底", got == dev_cli.to_string_lossy(), &got);
+            let got = core::logfilter::uploader::resolve_cli_named("", &deep.to_string_lossy(), "shj-oa3-upload.exe");
+            check("回传程序开发布局向上兜底", got == dev_cli.to_string_lossy(), &got);
             let _ = std::fs::remove_dir_all(&cdir);
         }
         // 缺 OA3 必需字段的行（非 OA3 判型的日志，如 e-autotest）：记「跳过(缺字段)」，不能记「失败」
@@ -1576,10 +2146,10 @@ fn main() -> eframe::Result<()> {
     // 资源控制：进程优先级（服务器上别抢生产任务）
     apply_process_priority(&cfg.process_priority);
     if cfg.auto_start {
-        // 自动开跑：**尊重配置里的工作模式**（scan / filter / retry 都能无人值守跑）。
+        // 自动开跑：**尊重配置里的工作模式**（scan / parse / upload / retry / snquery 都能无人值守跑）。
         // 旧逻辑无条件改成 filter —— 配了 retry 的机器一开启自动运行就跑错模式（跑成日志筛选）。
-        if !matches!(cfg.work_mode.as_str(), "scan" | "filter" | "retry") {
-            cfg.work_mode = "filter".into();
+        if !matches!(cfg.work_mode.as_str(), "scan" | "parse" | "upload" | "retry" | "snquery") {
+            cfg.work_mode = "parse".into();
         }
     }
     let auto_mode = cfg.auto_start || !cli.config.is_empty();

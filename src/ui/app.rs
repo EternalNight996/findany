@@ -26,10 +26,18 @@ const FLASH_MS: u64 = 1200;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WorkMode {
     Scan,
-    Filter,
+    /// **日志解析**：扫目录 → 判型 + 字段提取 → 表格 / Excel / 审计 CSV。
+    /// **只解析，不联网、不回传**（回传参数在这一档完全不显示）。
+    Parse,
+    /// **数据回传**：扫目录 → 解析 .log → 逐台调第三方 CLI 回传（老「日志筛选 / 回传」的回传半边）。
+    /// 这一档必然回传，所以不再有「启用数据回传」开关。
+    Upload,
     /// **独立模式**：历史结果重传 —— 选目录、递归解析 filter_result.xlsx、逐文件回传。
-    /// 不跑文件遍历/字段提取（数据来自历史产物），所以单独成一档，不与扫描/筛选混在一起。
+    /// 不跑文件遍历/字段提取（数据来自历史产物），所以单独成一档，不与扫描/解析混在一起。
     Retry,
+    /// **独立模式**：SHJ 在线查询 —— 给 SN 清单，直接向观星台要测试结果（不扫目录、不读日志）。
+    /// 与「解析/回传/重传」共用同一张表与同一套导出（不另起界面），数据来源换成平台 HTTP 接口。
+    SnQuery,
 }
 
 impl WorkMode {
@@ -37,23 +45,32 @@ impl WorkMode {
     fn key(self) -> &'static str {
         match self {
             WorkMode::Scan => "scan",
-            WorkMode::Filter => "filter",
+            WorkMode::Parse => "parse",
+            WorkMode::Upload => "upload",
             WorkMode::Retry => "retry",
+            WorkMode::SnQuery => "snquery",
         }
     }
     fn from_key(s: &str) -> Self {
         match s {
             "scan" => WorkMode::Scan,
+            "upload" => WorkMode::Upload,
             "retry" => WorkMode::Retry,
-            _ => WorkMode::Filter,
+            "snquery" => WorkMode::SnQuery,
+            // 老档 `filter`（解析+回传合一）：autoconfig 加载时已按「是否开了回传」迁移成
+            // parse / upload；这里兜底走解析档（安全：不会因为读错档位就静默回传）
+            "parse" | "filter" => WorkMode::Parse,
+            _ => WorkMode::Parse,
         }
     }
     /// 顶栏下拉的显示名
     fn label(self) -> &'static str {
         match self {
             WorkMode::Scan => "通用扫描（包含 / 不包含）",
-            WorkMode::Filter => "日志筛选 / 回传（etest 系）",
+            WorkMode::Parse => "日志解析（etest 系）",
+            WorkMode::Upload => "数据回传（解析日志后逐台回传）",
             WorkMode::Retry => "历史结果重传（解析 filter_result.xlsx）",
+            WorkMode::SnQuery => "SN 在线查询（SHJ 观星台测试结果）",
         }
     }
 }
@@ -65,12 +82,14 @@ enum SaveState {
     Failed,
 }
 
-/// 模式数组下标（顺序与 `autoconfig::load_mode_configs` 一致：scan / filter / retry）
+/// 模式数组下标（顺序与 `autoconfig::MODE_KEYS` 一致：scan / parse / upload / retry / snquery）
 fn mode_idx(m: WorkMode) -> usize {
     match m {
         WorkMode::Scan => 0,
-        WorkMode::Filter => 1,
-        WorkMode::Retry => 2,
+        WorkMode::Parse => 1,
+        WorkMode::Upload => 2,
+        WorkMode::Retry => 3,
+        WorkMode::SnQuery => 4,
     }
 }
 
@@ -82,6 +101,8 @@ struct ModeData {
     index: std::collections::HashMap<String, usize>,
     pool: Option<std::sync::Arc<crate::core::lru_pool::RowPool<Map<String, Value>>>>,
     summary: FilterSummary,
+    /// SN 在线查询的结论（只有 snquery 模式用；按模式独立保存，切回来还能看到上次的统计）
+    sn_out: Option<crate::core::snquery::SnOutcome>,
     last_row_count: usize,
     rows_changed: bool,
     ui_truncated_note: bool,
@@ -104,6 +125,12 @@ enum Running {
         sn: String,
         status: String,
     },
+    /// **SHJ 在线查询**（独立执行体）：不遍历目录、不解析日志，逐台调平台接口。
+    SnQuery {
+        handle: Arc<crate::core::snquery::SnHandle>,
+        rx: Receiver<crate::core::snquery::SnEvent>,
+        t0: Instant,
+    },
 }
 
 /// 待主上裁决的「续跑询问」：点开始时读到上次未完成的任务节点，先问「继续上次 / 从头开始」。
@@ -116,13 +143,47 @@ struct ResumePrompt {
     scan_mode: bool,
 }
 
+/// SHJ 登录态：「配置」界面登录一次拿到 token，在线检索与回传共用（不再每轮重新登录）。
+#[derive(Clone)]
+struct ShjSession {
+    base_url: String,
+    username: String,
+    token: String,
+    account_type: String,
+    login_path: String,
+    at: Instant,
+}
+
+/// 顶层页面：主界面（搜索）/ 统一登录 / 项目配置（整页）
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    Main,
+    Login,
+    Config,
+}
+
+/// 配置页要渲染的部分：模式专属（扫描目标 + 该模式配置）/ 通用（自动运行 / 运行参数 / 输出）
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsPart {
+    Mode,
+    Common,
+}
+
+impl ShjSession {
+    /// 当前配置（服务端 + 账号）与登录态是否匹配：改了口令不影响会话，改了地址/账号就得重登
+    fn matches(&self, cfg: &SearchConfig) -> bool {
+        self.base_url.trim_end_matches('/') == cfg.shj_base_url.trim().trim_end_matches('/')
+            && self.username == cfg.shj_username.trim()
+    }
+}
+
 pub struct FindanyApp {
     cfg: SearchConfig,
-    /// 三个模式各自的模版（顺序 scan / filter / retry）：左侧栏的数据（含扫描目标目录）
+    /// 五个模式各自的模版（顺序 scan / parse / upload / retry / snquery）：左侧栏的数据（含扫描目标目录）
     /// 按模式独立，切模式互不覆盖。`cfg` 永远是「当前模式」那一份，切模式时与对应槽互换。
-    cfg_modes: [SearchConfig; 3],
-    /// 三个模式各自的结果数据（表格 / 汇总 / 缓存池）：切模式时整份换，互不串用
-    mode_data: [ModeData; 3],
+    cfg_modes: [SearchConfig; 5],
+    /// 五个模式各自的结果数据（表格 / 汇总 / 缓存池）：切模式时整份换，互不串用
+    mode_data: [ModeData; 5],
     /// 上次落盘时的配置快照（用于顶栏「有改动，点保存配置」提示）
     snapshot: SearchConfig,
     mode: WorkMode,
@@ -143,6 +204,8 @@ pub struct FindanyApp {
     filter_index: std::collections::HashMap<String, usize>,
     /// 两个模式共用的汇总（统一管道产出；扫描模式的命中/未命中也在 FilterSummary 里）
     summary: FilterSummary,
+    /// SN 在线查询的结论（只有 snquery 模式用；切模式时整份跟着 ModeData 走）
+    sn_out: Option<crate::core::snquery::SnOutcome>,
     logs: Vec<(String, String, String)>,
     log_open: bool,
     countdown: Option<u32>,
@@ -186,13 +249,23 @@ pub struct FindanyApp {
     scan_out_dir: String,
     font_note: String,
     proc_dir: std::path::PathBuf,
+    /// SHJ 登录态（配置界面登录一次，在线检索与回传共用）
+    shj_session: Option<ShjSession>,
+    /// 登录中（后台线程结果）
+    login_rx: Option<Receiver<std::result::Result<ShjSession, String>>>,
+    /// 顶层页面：主界面 / 统一登录 / 项目配置
+    view: View,
+    /// 配置页左侧选中的项（0..5 = 模式；5 = 运行参数/自动运行）
+    cfg_sel: usize,
+    /// 启动自动登录只尝试一次（避免登录失败后每帧重试）
+    auto_login_tried: bool,
 }
 
 impl FindanyApp {
     pub fn new(cfg: SearchConfig, proc_dir: std::path::PathBuf, font_note: String, auto_mode: bool) -> Self {
         let start_mode = WorkMode::from_key(&cfg.work_mode);
-        // 没显式装载三份模版时，三个模式先都拿到这一份（之后各自独立演化）
-        let cfg_modes = [cfg.clone(), cfg.clone(), cfg.clone()];
+        // 没显式装载模版时，五个模式先都拿到这一份（之后各自独立演化）
+        let cfg_modes = [cfg.clone(), cfg.clone(), cfg.clone(), cfg.clone(), cfg.clone()];
         let mut logs = Vec::new();
         logs.push((
             chrono::Local::now().format("%H:%M:%S").to_string(),
@@ -213,6 +286,7 @@ impl FindanyApp {
             row_pool: None,
             filter_index: std::collections::HashMap::new(),
             summary: FilterSummary::default(),
+            sn_out: None,
             logs,
             log_open: false,
             countdown: None,
@@ -241,6 +315,11 @@ impl FindanyApp {
             scan_out_dir: String::new(),
             font_note,
             proc_dir,
+            shj_session: None,
+            login_rx: None,
+            view: View::Main,
+            cfg_sel: 0,
+            auto_login_tried: false,
         };
         app
     }
@@ -314,6 +393,7 @@ impl FindanyApp {
     fn cancelling(&self) -> bool {
         match &self.running {
             Running::Filter { handle, .. } => handle.cancel.load(Ordering::Relaxed),
+            Running::SnQuery { handle, .. } => handle.cancel.load(Ordering::Relaxed),
             Running::Idle => false,
         }
     }
@@ -325,12 +405,20 @@ impl FindanyApp {
     }
 
 
-    /// 载入三个模式的模版（启动时由 main 传进来；不调用则三份都等于当前 cfg）
-    pub fn set_mode_cfgs(&mut self, modes: [SearchConfig; 3]) {
+    /// 载入五个模式的模版（启动时由 main 传进来；不调用则五份都等于当前 cfg）
+    pub fn set_mode_cfgs(&mut self, modes: [SearchConfig; 5]) {
         self.cfg_modes = modes;
         // 当前模式这一份以 self.cfg 为准：顶层 [filter]/[upload]/[run] 就是它的镜像
         let i = mode_idx(self.mode);
         self.cfg_modes[i] = self.cfg.clone();
+        // [shj] 全局：启动时把顶层 [shj] 的登录配置铺到所有模式槽
+        for slot in self.cfg_modes.iter_mut() {
+            slot.shj_base_url = self.cfg.shj_base_url.clone();
+            slot.shj_username = self.cfg.shj_username.clone();
+            slot.shj_password = self.cfg.shj_password.clone();
+            slot.shj_auth_mode = self.cfg.shj_auth_mode.clone();
+            slot.remember_password = self.cfg.remember_password;
+        }
     }
 
     /// 把当前 cfg 存回它对应的模式槽（切模式 / 保存配置前都要做）
@@ -357,12 +445,44 @@ impl FindanyApp {
         self.mode = m;
         self.cfg = self.cfg_modes[dst].clone();
         self.cfg.work_mode = m.key().into();
+        // [shj] 是**全局**登录配置（服务端 / 账号 / 口令 / 认证方式 / 记住密码），
+        // 不属于任何模式：切模式必须沿用当前登录态，否则会被当成「没登录」要求重登。
+        let shj_prev = (
+            self.cfg_modes[cur].shj_base_url.clone(),
+            self.cfg_modes[cur].shj_username.clone(),
+            self.cfg_modes[cur].shj_password.clone(),
+            self.cfg_modes[cur].shj_auth_mode.clone(),
+            self.cfg_modes[cur].remember_password,
+        );
+        self.cfg.shj_base_url = shj_prev.0.clone();
+        self.cfg.shj_username = shj_prev.1.clone();
+        self.cfg.shj_password = shj_prev.2.clone();
+        self.cfg.shj_auth_mode = shj_prev.3.clone();
+        self.cfg.remember_password = shj_prev.4;
+        // 把全局 SHJ 配置写回目标模式槽，保存时 [shj] 与各模式镜像一致
+        self.store_mode_cfg();
+        // 各档语义在这里钉死：解析档永不回传；回传档必然回传（不再给「启用回传」开关）
+        match m {
+            WorkMode::Parse => self.cfg.enabled = false,
+            WorkMode::Upload => self.cfg.enabled = true,
+            _ => {}
+        }
         self.restore_mode_data(dst);
         // 换模式不是配置改动：快照跟着走，别让顶栏一直提示「有改动」
         self.snapshot = self.cfg.clone();
         self.dirty_now = false;
         // 挂着的续跑询问是上一个模式的，不能带到新模式来
         self.resume_prompt = None;
+    }
+
+    /// 走「日志管道」的档（解析 / 回传 / 重传）：共用同一张表、同一套产物写出
+    fn is_log_mode(&self) -> bool {
+        matches!(self.mode, WorkMode::Parse | WorkMode::Upload | WorkMode::Retry)
+    }
+
+    /// 这一档会不会真回传（数据回传 / 历史结果重传）
+    fn upload_on(&self) -> bool {
+        matches!(self.mode, WorkMode::Upload | WorkMode::Retry)
     }
 
     /// 把当前结果数据整份取出（切模式用）
@@ -372,6 +492,7 @@ impl FindanyApp {
             index: std::mem::take(&mut self.filter_index),
             pool: self.row_pool.take(),
             summary: std::mem::take(&mut self.summary),
+            sn_out: self.sn_out.take(),
             last_row_count: std::mem::replace(&mut self.last_row_count, 0),
             rows_changed: std::mem::replace(&mut self.rows_changed, false),
             ui_truncated_note: std::mem::replace(&mut self.ui_truncated_note, false),
@@ -386,6 +507,7 @@ impl FindanyApp {
         self.filter_index = d.index;
         self.row_pool = d.pool;
         self.summary = d.summary;
+        self.sn_out = d.sn_out;
         self.last_row_count = d.last_row_count;
         self.rows_changed = d.rows_changed;
         self.ui_truncated_note = d.ui_truncated_note;
@@ -396,8 +518,17 @@ impl FindanyApp {
     fn save_now(&mut self) -> bool {
         let path = crate::core::logfilter::autoconfig::config_path();
         self.store_mode_cfg();
-        let modes = self.cfg_modes.clone();
-        match crate::core::logfilter::autoconfig::save_config_all(&path, &self.cfg, &modes) {
+        self.apply_common_to_all_modes();
+        // 未勾「保存密码」：口令不落盘（内存里保留，本次登录态照用）
+        let mut saved_cfg = self.cfg.clone();
+        let mut modes = self.cfg_modes.clone();
+        if !self.cfg.remember_password {
+            saved_cfg.shj_password.clear();
+            for m in modes.iter_mut() {
+                m.shj_password.clear();
+            }
+        }
+        match crate::core::logfilter::autoconfig::save_config_all(&path, &saved_cfg, &modes) {
             Ok(p) => {
                 self.snapshot = self.cfg.clone();
                 self.dirty_now = false;
@@ -414,6 +545,38 @@ impl FindanyApp {
     fn mark_saved(&mut self, ok: bool) {
         self.save_state = if ok { SaveState::Saved } else { SaveState::Failed };
         self.save_flash_at = Some(Instant::now());
+    }
+
+    /// 通用配置对所有模式生效：保存时把共用项刷到其余模式，
+    /// 免得「通用配置」里改的值只落在最后切过的那个模式上
+    fn apply_common_to_all_modes(&mut self) {
+        let c = self.cfg.clone();
+        for slot in self.cfg_modes.iter_mut() {
+            slot.auto_start = c.auto_start;
+            slot.countdown_sec = c.countdown_sec;
+            slot.auto_close = c.auto_close;
+            slot.threads = c.threads;
+            slot.encoding = c.encoding.clone();
+            slot.max_file_mb = c.max_file_mb;
+            slot.ui_refresh_ms = c.ui_refresh_ms;
+            slot.recursive = c.recursive;
+            slot.copy_files = c.copy_files;
+            slot.record_miss = c.record_miss;
+            slot.throttle_ms = c.throttle_ms;
+            slot.max_files = c.max_files;
+            slot.cache_capacity_rows = c.cache_capacity_rows;
+            slot.mem_limit_mb = c.mem_limit_mb;
+            slot.batch_dirs = c.batch_dirs;
+            slot.batch_name_filter = c.batch_name_filter.clone();
+            slot.process_priority = c.process_priority.clone();
+            slot.out_dir = c.out_dir.clone();
+            // [shj] 全局：登录配置不属于任何模式，保存时同步到所有槽（切模式不丢登录）
+            slot.shj_base_url = c.shj_base_url.clone();
+            slot.shj_username = c.shj_username.clone();
+            slot.shj_password = c.shj_password.clone();
+            slot.shj_auth_mode = c.shj_auth_mode.clone();
+            slot.remember_password = c.remember_password;
+        }
     }
 
     /// 只做两件事：手动保存按钮的状态闪回 + 「配置是不是和文件不一致」的检测。
@@ -524,7 +687,11 @@ impl FindanyApp {
             crate::core::logfilter::retry::spawn_retry(
                 root_dir.clone(),
                 rcfg.out_dir.clone(),
-                rcfg.profile.clone(),
+                if rcfg.profiles.is_empty() {
+                    vec![rcfg.profile.clone()]
+                } else {
+                    rcfg.profiles.clone()
+                },
                 rcfg.dry_run,
                 tx,
             )
@@ -612,11 +779,28 @@ impl FindanyApp {
             }
             return;
         }
+        if self.cfg.upload_target_list().iter().any(|t| t == "shj") && self.shj_token().is_none() {
+            self.open_config();
+            self.feedback("warn", "回传目标是 SHJ服务器：请先在「配置」里登录 SHJ（登录一次，检索与回传共用）");
+            self.push_log("warn", "未登录 SHJ：已打开配置窗口，登录后再开始重传");
+            return;
+        }
         // 重传的「根」就用上面「扫描目标」里的路径（不再另弹选目录框）：递归找里面的 filter_result.xlsx
         let app_dir = self.proc_dir.to_string_lossy().to_string();
         let mut rcfg = crate::core::auto_run::filter_cfg_from_cfg(&self.cfg, &app_dir);
         rcfg.mode = "retry".into();
-        // 重传是真调 CLI 的：找不到就别开跑（否则每个文件都「CLI 不存在」，白等一轮还全红）
+        // SHJ 目标用「配置」里的登录态（不再每轮用账号口令登录）
+        if let Some(t) = self.shj_token() {
+            for p in rcfg.profiles.iter_mut() {
+                if p.target_label == "SHJ服务器" {
+                    p.secret_key = t.clone();
+                }
+            }
+            if rcfg.profile.target_label == "SHJ服务器" {
+                rcfg.profile.secret_key = t;
+            }
+        }
+        // 重传是真调 SHJ 上传程序的：找不到就别开跑（否则每个文件都「程序不存在」，白等一轮还全红）
         if !rcfg.dry_run && !std::path::Path::new(&rcfg.profile.cli_path).is_file() {
             let got = if rcfg.profile.cli_path.is_empty() {
                 "(空)".to_string()
@@ -626,7 +810,7 @@ impl FindanyApp {
             self.feedback(
                 "err",
                 format!(
-                    "找不到回传 CLI（{got}）：在左侧「CLI 路径」选好 intunehelper_cli.exe；留空时按程序目录 {} 找",
+                    "找不到回传程序（{got}）：视源目标放 intunehelper_cli.exe、SHJ 目标放 shj-oa3-upload.exe 到程序目录；留空时按程序目录 {} 找",
                     self.proc_dir.display()
                 ),
             );
@@ -646,7 +830,61 @@ impl FindanyApp {
         self.begin_run_with_resume(rcfg, false);
     }
 
-    fn start_filter(&mut self) {
+    /// 启动「日志管道」：`upload=false` = 日志解析（只解析出表/出 Excel）；
+    /// `upload=true` = 数据回传（解析 .log 后逐台调第三方 CLI 回传）。
+    /// 两档跑的是同一条引擎，差异只有「要不要回传」以及界面上显示哪一组配置。
+    fn start_filter(&mut self, upload: bool) {
+        if self.running() || self.starting {
+            self.feedback("warn", "已在运行中，忽略重复点击");
+            return;
+        }
+        // 与档位语义对齐：解析档恒关回传、回传档恒开（保存后 --auto 也按这个跑）
+        self.cfg.enabled = upload;
+        self.cfg.resolve_out_dir(&self.proc_dir);
+        let errs = self.cfg.validate();
+        if !errs.is_empty() {
+            let joined = errs.join("；");
+            let what = if upload { "回传" } else { "解析" };
+            self.feedback("err", format!("无法开始{what}：{joined}"));
+            for e in errs {
+                self.push_log("err", &e);
+            }
+            return;
+        }
+        if upload && self.cfg.upload_target_list().iter().any(|t| t == "shj") && self.shj_token().is_none() {
+            self.open_config();
+            self.feedback("warn", "回传目标是 SHJ服务器：请先在「配置」里登录 SHJ（登录一次，检索与回传共用）");
+            self.push_log("warn", "未登录 SHJ：已打开配置窗口，登录后再开始回传");
+            return;
+        }
+        self.starting = true;
+        let app_dir = self.proc_dir.to_string_lossy().to_string();
+        let mut rcfg = crate::core::auto_run::filter_cfg_from_cfg(&self.cfg, &app_dir);
+        // 显式钉住模式：进度节点与指纹都按它取，别让配置里的旧 work_mode 把节点指到别的模式去
+        rcfg.mode = if upload { "upload" } else { "parse" }.into();
+        rcfg.upload_enabled = upload;
+        // SHJ 目标用「配置」里的登录态（不再每轮用账号口令登录）
+        if upload {
+            if let Some(t) = self.shj_token() {
+                for p in rcfg.profiles.iter_mut() {
+                    if p.target_label == "SHJ服务器" {
+                        p.secret_key = t.clone();
+                    }
+                }
+                if rcfg.profile.target_label == "SHJ服务器" {
+                    rcfg.profile.secret_key = t;
+                }
+            }
+        }
+        // 起跑入口两个模式共用：先查有没有上次没跑完的任务（有就先问主上）
+        self.begin_run_with_resume(rcfg, false);
+    }
+
+    /// 启动「SN 在线查询」（第 4 档）：校验 → 后台登录 + 逐台查 → 结果按行回填**现有表格**。
+    ///
+    /// 共用同一套运行态（开始/停止/倒计时/导出），不新建窗口、不新建程序；
+    /// 数据来源从「本地目录」换成「观星台 HTTP 接口」，所以走独立执行体（不经过文件管道）。
+    fn start_snquery(&mut self) {
         if self.running() || self.starting {
             self.feedback("warn", "已在运行中，忽略重复点击");
             return;
@@ -655,28 +893,172 @@ impl FindanyApp {
         let errs = self.cfg.validate();
         if !errs.is_empty() {
             let joined = errs.join("；");
-            self.feedback("err", format!("无法开始筛选：{joined}"));
+            self.feedback("err", format!("无法开始在线查询：{joined}"));
             for e in errs {
                 self.push_log("err", &e);
             }
             return;
         }
-        self.starting = true;
-        let app_dir = self.proc_dir.to_string_lossy().to_string();
-        let mut rcfg = crate::core::auto_run::filter_cfg_from_cfg(&self.cfg, &app_dir);
-        // 显式钉住模式：进度节点与指纹都按它取，别让配置里的旧 work_mode 把节点指到别的模式去
-        rcfg.mode = "filter".into();
-        // 起跑入口两个模式共用：先查有没有上次没跑完的任务（有就先问主上）
-        self.begin_run_with_resume(rcfg, false);
+        // 账号口令在「配置」界面登录一次；这里只认登录态（不再每轮重新登录）
+        let Some(token) = self.shj_token() else {
+            self.open_config();
+            self.feedback(
+                "warn",
+                "请先在「配置」里登录 SHJ（服务端 / 账号 / 口令在配置界面填，登录后检索与回传共用）",
+            );
+            self.push_log("warn", "未登录 SHJ：已打开配置窗口，登录后再开始检索");
+            return;
+        };
+        let mut qcfg = crate::core::snquery::SnQueryCfg::from_cfg(&self.cfg);
+        qcfg.token = Some(token);
+        if qcfg.keywords.is_empty() {
+            self.feedback("err", "检索词为空：在左侧填 SN / 批次号 / 工单号（逗号或换行分隔，支持 * 通配）");
+            return;
+        }
+        self.reset_for_new_run();
+        self.sn_out = None;
+        self.summary = FilterSummary::default();
+        let (tx, rx) = std::sync::mpsc::sync_channel(64);
+        let handle = crate::core::snquery::spawn(qcfg.clone(), tx);
+        self.feedback(
+            "info",
+            format!(
+                "正在检索 {} 个词：{}（账号 {}，{}；数据类型 {}）…",
+                qcfg.keywords.len(),
+                qcfg.base_url,
+                qcfg.username,
+                if qcfg.auth_mode == "auto" { "自动识别账号类型" } else { &qcfg.auth_mode },
+                if qcfg.wants_logs() { "完整日志文件" } else { "测试数据" }
+            ),
+        );
+        self.running = Running::SnQuery { handle, rx, t0: Instant::now() };
+    }
+
+    /// SN 在线查询的事件轮询（独立事件源；每帧最多消费 512 条，界面不会被一次灌爆）
+    fn poll_snquery(&mut self) {
+        use crate::core::snquery::SnEvent;
+        let mut events: Vec<SnEvent> = Vec::new();
+        if let Running::SnQuery { rx, .. } = &self.running {
+            while events.len() < 512 {
+                match rx.try_recv() {
+                    Ok(ev) => events.push(ev),
+                    Err(_) => break,
+                }
+            }
+        }
+        let mut done = None;
+        let mut row_added = false;
+        for ev in events {
+            match ev {
+                SnEvent::Log(lvl, msg) => self.push_log(&lvl, &msg),
+                SnEvent::Progress => {}
+                SnEvent::Item(row) => {
+                    self.upsert_filter_row(&row);
+                    row_added = true;
+                }
+                SnEvent::Done(out) => done = Some(out),
+            }
+        }
+        if row_added && self.starting {
+            self.starting = false;
+            self.feedback("info", format!("在线查询进行中：已出 {} 行", self.filter_items.len()));
+        }
+        if let Some(out) = done {
+            self.finish_snquery(out);
+        }
+        self.need_repaint = true;
+    }
+
+    /// 在线查询收尾：判 PASS/FAIL + 打 R 结论 + 弹完成/倒计时（与另三档同一套收尾习惯）
+    fn finish_snquery(&mut self, out: crate::core::snquery::SnOutcome) {
+        self.running = Running::Idle;
+        self.starting = false;
+        let (content, ok) = crate::core::snquery::verdict(&out, self.cfg.shj_offline_ok);
+        self.summary.elapsed = out.elapsed;
+        let empty = out.keywords == 0;
+        let has_records = out.records > 0;
+        self.sn_out = Some(out);
+        self.push_log(if ok { "ok" } else { "err" }, &format!("{content}"));
+        crate::core::result::emit(&content, ok, "snquery");
+        let mark = if ok { "PASS" } else { "FAIL" };
+        self.feedback(
+            if ok { "ok" } else { "err" },
+            format!("在线查询完成（{mark}）：{content}"),
+        );
+        // 「获取后自动导出」：查到记录就落产物（默认开；完整日志已经在查询过程中落盘）
+        if has_records && self.cfg.shj_auto_export {
+            self.export_sn_now();
+        }
+        // 与 finish_ui 同口径：有数据才弹完成；auto_close 开且判定 PASS 才倒计时关
+        if empty {
+            self.countdown = None;
+        } else if self.cfg.auto_close && ok {
+            self.countdown = Some(self.cfg.countdown_sec.max(1) as u32);
+        } else {
+            self.countdown = Some(0);
+        }
+    }
+
+    /// 「导出当前数据」的在线查询分支：批次目录 + `sn_query_result.xlsx`（后台线程写）
+    fn export_sn_now(&mut self) {
+        let Some(out) = self.sn_out.clone() else {
+            self.feedback("warn", "还没有查询结论，先跑一轮再导出");
+            return;
+        };
+        if self.filter_items.is_empty() {
+            self.feedback("warn", "表格里还没有数据，先跑一次再导出");
+            return;
+        }
+        self.cfg.resolve_out_dir(&self.proc_dir);
+        let cfg = self.cfg.clone();
+        let rows = self.filter_items.clone();
+        let q = crate::core::snquery::SnQueryCfg::from_cfg(&cfg);
+        // 完整日志模式在查询过程中已经建好批次目录：清单 xlsx 直接放进去，不再新建一个
+        let reuse_batch = out.batch_dir.clone();
+        self.spawn_job("正在导出在线查询结果", move || {
+            let batch = if !reuse_batch.is_empty() {
+                reuse_batch
+            } else {
+                match crate::core::exporter::make_batch_dir(&cfg.out_dir) {
+                    Ok(b) => b.path,
+                    Err(e) => return (format!("创建产物目录失败：{e}"), String::new()),
+                }
+            };
+            let path = std::path::Path::new(&batch).join("sn_query_result.xlsx");
+            let summary: Vec<(&str, String)> = vec![
+                ("模式", "在线检索（SHJ 观星台）".to_string()),
+                ("服务端", q.base_url.clone()),
+                ("登录账号", q.username.clone()),
+                ("认证方式", q.auth_mode.clone()),
+                ("检索词", q.keywords.join("，")),
+                ("测试平台", if q.platform.is_empty() { "全部".into() } else { q.platform.clone() }),
+                ("工站", if q.station.is_empty() { "全部".into() } else { q.station.clone() }),
+                ("数据类型", if q.wants_logs() { "完整日志文件".into() } else { "测试数据".into() }),
+                ("记录数 / SN 台数", format!("{} / {}", out.records, out.sns)),
+                ("通过 / 未通过", format!("{} / {}", out.passed, out.failed)),
+                ("未找到 / 查询失败", format!("{} / {}", out.missing, out.errors)),
+                ("日志 下载 / 缺失", format!("{} / {}", out.logs_ok, out.logs_missing)),
+                ("耗时(秒)", format!("{:.2}", out.elapsed)),
+                ("导出时间", chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()),
+                ("说明", "一条 = 一个工站的一次过站记录".to_string()),
+            ];
+            match crate::core::logfilter::report::export_sn_excel(&path.to_string_lossy(), &rows, &summary) {
+                Ok(p) => (format!("已导出 {} 条 → {p}", rows.len()), batch),
+                Err(e) => (format!("导出失败：{e}"), String::new()),
+            }
+        });
     }
 
     fn stop(&mut self) {
         match &self.running {
             Running::Filter { handle, .. } => handle.cancel.store(true, Ordering::SeqCst),
+            Running::SnQuery { handle, .. } => handle.cancel.store(true, Ordering::SeqCst),
             Running::Idle => {}
         }
-        let tail = if self.mode == WorkMode::Filter {
-            // 筛选中途停止不写产物（回传流程被中断，产物不完整）；数据都在表格里，一键导出即可留档
+        let tail = if self.mode == WorkMode::SnQuery {
+            "已请求停止：正在收尾（已查到的结果保留在表格里，点「导出当前数据」可落盘）"
+        } else if self.is_log_mode() {
+            // 解析/回传中途停止不写产物（流程被中断，产物不完整）；数据都在表格里，一键导出即可留档
             "已请求停止：正在收尾（结果保留在表格里，点「导出当前数据」可落盘）"
         } else {
             "已请求停止：正在收尾（已完成的部分会导出到输出目录）"
@@ -692,6 +1074,11 @@ impl FindanyApp {
     fn export_now(&mut self) {
         if self.job_rx.is_some() {
             self.feedback("warn", "上一个后台任务（导出/打开目录）还没结束，稍等再点");
+            return;
+        }
+        // 在线查询的行结构与日志不同，走自己的 Excel 列与摘要
+        if self.mode == WorkMode::SnQuery {
+            self.export_sn_now();
             return;
         }
         let n = self.filter_items.len();
@@ -763,7 +1150,7 @@ impl FindanyApp {
             Ok((msg, dir)) => {
                 let bad = msg.contains("失败") || msg.contains("打不开") || msg.contains("无法");
                 if !dir.is_empty() {
-                    if self.mode == WorkMode::Filter {
+                    if self.is_log_mode() {
                         self.summary.batch_dir = dir;
                     } else {
                         self.scan_out_dir = dir;
@@ -855,8 +1242,20 @@ impl FindanyApp {
         let Some(dir) = pick_folder() else { return };
         let dir_s = dir.to_string_lossy().to_string();
         let app_dir = self.proc_dir.to_string_lossy().to_string();
-        let rcfg = crate::core::auto_run::filter_cfg_from_cfg(&self.cfg, &app_dir);
-        let profile = rcfg.profile.clone();
+        let mut rcfg = crate::core::auto_run::filter_cfg_from_cfg(&self.cfg, &app_dir);
+        let mut profiles = if rcfg.profiles.is_empty() {
+            vec![rcfg.profile.clone()]
+        } else {
+            rcfg.profiles.clone()
+        };
+        if let Some(t) = self.shj_token() {
+            for p in profiles.iter_mut() {
+                if p.target_label == "SHJ服务器" {
+                    p.secret_key = t.clone();
+                }
+            }
+        }
+        let _ = &mut rcfg;
         let dry_run = self.cfg.dry_run;
         self.spawn_job("正在从历史结果重传（递归扫描目录）", move || {
             // 递归展开目录：找 filter_result.xlsx
@@ -867,7 +1266,7 @@ impl FindanyApp {
                     String::new(),
                 );
             }
-            match run_retry_job(&files, &profile, dry_run) {
+            match run_retry_job(&files, &profiles, dry_run) {
                 Ok(msg) => (msg, String::new()),
                 Err(e) => (format!("重传失败：{e}"), String::new()),
             }
@@ -903,6 +1302,11 @@ impl FindanyApp {
     // ---------- 事件轮询 ----------
 
     fn poll(&mut self) {
+        // SN 在线查询是独立事件源（SnEvent ≠ FilterEvent）：先分流，别让下面的管道分支去匹配它
+        if let Running::SnQuery { .. } = &self.running {
+            self.poll_snquery();
+            return;
+        }
         // 单帧事件预算：数据量大时通道里可能堆着几万条事件，一帧全消费会把界面卡死；
         // 超预算就留到下一帧（try_recv 队列不会丢事件）。
         let budget = Instant::now() + Duration::from_millis(6);
@@ -1078,9 +1482,14 @@ impl FindanyApp {
                             s.extracted, s.total, s.upload_ok, s.upload_conflict, s.upload_fail,
                             if s.upload_dry > 0 { format!(" / dry-run {}", s.upload_dry) } else { String::new() }
                         )
+                    } else if self.mode == WorkMode::Parse {
+                        format!(
+                            "解析完成：提取 {}/{}（未知类型 {}，跳过 {}），产物 {}",
+                            s.extracted, s.total, s.unknown, s.skipped, s.batch_dir
+                        )
                     } else {
                         format!(
-                            "筛选完成：提取 {}/{}（未知类型 {}），回传 成功 {} / 冲突 {} / 失败 {}{}",
+                            "回传完成：提取 {}/{}（未知类型 {}），回传 成功 {} / 冲突 {} / 失败 {}{}",
                             s.extracted, s.total, s.unknown, s.upload_ok, s.upload_conflict, s.upload_fail,
                             if s.upload_dry > 0 { format!(" / dry-run {}", s.upload_dry) } else { String::new() }
                         )
@@ -1091,7 +1500,7 @@ impl FindanyApp {
                 let upload_on = if self.mode == WorkMode::Retry {
                     self.summary.upload_ok + self.summary.upload_conflict + self.summary.upload_fail > 0
                 } else {
-                    self.cfg.enabled
+                    self.upload_on()
                 };
                 // 拦截（都不判 PASS、不倒计时不关，自动化跑歪了必须有人看到）：
                 //  ① 数据为空；② 开了正式回传却没真的回传（定向类型一台没匹配到 / 一台都没回传 / 有失败冲突）
@@ -1116,15 +1525,22 @@ impl FindanyApp {
                 }
                 // 验收输出：R<{content,status,opts}>R（与 --auto 同一套结论）
                 self.starting = false;
-                // 结论：重传与日志筛选各用各的口径（同一份 summary，界面与 --auto 判的是同一套）
+                // 结论：重传 / 解析 / 回传各用各的口径（同一份 summary，界面与 --auto 判的是同一套）
                 let (content, ok) = if self.mode == WorkMode::Retry {
                     crate::core::logfilter::retry::retry_verdict(&self.summary, self.cfg.dry_run)
+                } else if self.mode == WorkMode::Parse {
+                    fengine::parse_verdict(&self.summary)
                 } else {
                     fengine::filter_verdict(&self.summary, upload_on, self.cfg.dry_run)
                 };
-                crate::core::result::emit(&content, ok, "filter");
+                crate::core::result::emit(&content, ok, self.mode.key());
                 let mark = if ok { "PASS" } else { "FAIL" };
-                self.feedback(if ok { "ok" } else { "err" }, format!("筛选完成（{mark}）：{content}"));
+                let what = match self.mode {
+                    WorkMode::Retry => "重传",
+                    WorkMode::Parse => "解析",
+                    _ => "回传",
+                };
+                self.feedback(if ok { "ok" } else { "err" }, format!("{what}完成（{mark}）：{content}"));
             }
             let _ = note;
         }
@@ -1138,7 +1554,7 @@ impl FindanyApp {
         self.running = Running::Idle;
         self.last_tick = None;
         let empty = self.summary.total == 0 || self.summary.extracted == 0;
-        let upload_on = self.cfg.enabled && !self.cfg.dry_run;
+        let upload_on = self.upload_on() && !self.cfg.dry_run;
         let ran = (self.summary.upload_ok + self.summary.upload_conflict + self.summary.upload_fail) > 0;
         let all_ok = ran && self.summary.upload_fail == 0 && self.summary.upload_conflict == 0;
         // **两个模式同一套完成弹窗规则**（主上要求同步）：
@@ -1146,7 +1562,7 @@ impl FindanyApp {
         //   → 倒计时并自动关；否则只弹提示不倒计时。
         // 旧实现按 mode 分支：筛选受 auto_close 控制、扫描无条件 Some(0) —— 同样的操作
         // 在两个模式下的弹窗/倒计时行为不一样。
-        let upload_bad = self.mode == WorkMode::Filter && upload_on && ran && !all_ok;
+        let upload_bad = self.mode == WorkMode::Upload && upload_on && ran && !all_ok;
         if empty {
             // 本次一个结果都没有（续跑时剩余已被跳完 / 目录里没有可处理的文件）：
             // **不弹「完成」窗口** —— 否则看起来就是「明明没运行却提示完成」。
@@ -1186,6 +1602,86 @@ impl FindanyApp {
     // ---------- 顶栏 ----------
 
     fn top_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        // 登录页 / 配置页：统一用一条简单标题栏（不显示「开始」）
+        if self.view != View::Main {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("findany").size(SIZE_TITLE).strong().color(p.brand));
+                ui.label(theme::dim(format!("v{}", env!("CARGO_PKG_VERSION")), p));
+                ui.separator();
+                ui.label(
+                    RichText::new(if self.view == View::Login { "统一登录" } else { "项目配置" })
+                        .size(SIZE_BODY)
+                        .strong(),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.view == View::Config
+                        && ui
+                            .add(egui::Button::new(theme::body("退出登录", p)).min_size(egui::vec2(96.0, BTN_H)))
+                            .clicked()
+                    {
+                        self.shj_session = None;
+                        self.view = View::Login;
+                        self.feedback("info", "已退出 SHJ 登录");
+                    }
+                    // 保存配置：与主界面顶栏同一个按钮、同一套状态（已保存 ✓ / 保存失败）
+                    if self.view == View::Config {
+                        let (label, accent) = match self.save_state {
+                            SaveState::Saved => ("已保存 ✓", p.ok),
+                            SaveState::Failed => ("保存失败", p.err),
+                            SaveState::Idle => ("保存配置", p.brand),
+                        };
+                        let size = egui::vec2(118.0, BTN_H);
+                        let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+                        if ui.is_rect_visible(rect) {
+                            let fill = match self.save_state {
+                                SaveState::Idle => {
+                                    if resp.hovered() {
+                                        p.brand.gamma_multiply(0.20)
+                                    } else {
+                                        p.panel2
+                                    }
+                                }
+                                _ => accent.gamma_multiply(0.18),
+                            };
+                            ui.painter().rect(
+                                rect,
+                                egui::CornerRadius::same(theme::RADIUS),
+                                fill,
+                                egui::Stroke::new(1.0, accent),
+                                egui::StrokeKind::Inside,
+                            );
+                            ui.painter().text(
+                                rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                label,
+                                egui::FontId::proportional(SIZE_BODY),
+                                accent,
+                            );
+                        }
+                        if resp.clicked() {
+                            let ok = self.save_now();
+                            self.mark_saved(ok);
+                        }
+                        // 与主界面相同的「有改动/已同步」提示
+                        if self.dirty_now {
+                            ui.label(RichText::new("● 有改动，点「保存配置」写回").size(SIZE_SMALL).color(p.warn));
+                        } else {
+                            ui.label(RichText::new("● 已同步 findany.toml").size(SIZE_SMALL).color(p.ok));
+                        }
+                    }
+                    if ui
+                        .add(egui::Button::new(theme::body("返回主界面", p)).min_size(egui::vec2(110.0, BTN_H)))
+                        .clicked()
+                    {
+                        self.view = View::Main;
+                    }
+                    if let Some(s) = &self.shj_session {
+                        ui.label(theme::dim(format!("已登录：{}", s.username), p));
+                    }
+                });
+            });
+            return;
+        }
         ui.horizontal(|ui| {
             ui.label(RichText::new("findany").size(SIZE_TITLE).strong().color(p.brand));
             ui.label(theme::dim(format!("v{}", env!("CARGO_PKG_VERSION")), p));
@@ -1195,7 +1691,7 @@ impl FindanyApp {
                 .width(290.0)
                 .selected_text(self.mode.label())
                 .show_ui(ui, |ui| {
-                    for m in [WorkMode::Scan, WorkMode::Filter, WorkMode::Retry] {
+                    for m in [WorkMode::Scan, WorkMode::Parse, WorkMode::Upload, WorkMode::Retry, WorkMode::SnQuery] {
                         if ui.selectable_label(self.mode == m, m.label()).clicked() && self.mode != m {
                             self.switch_mode(m);
                         }
@@ -1242,6 +1738,15 @@ impl FindanyApp {
                 if resp.clicked() {
                     let ok = self.save_now();
                     self.mark_saved(ok);
+                }
+                // 配置：SHJ 账号口令在这里登录一次，在线检索与回传共用登录态
+                let cfg_label = if self.shj_session.is_some() { "项目配置" } else { "登录" };
+                if ui
+                    .add(egui::Button::new(theme::body(cfg_label, p)).min_size(egui::vec2(86.0, BTN_H)))
+                    .on_hover_text("SHJ 服务端 / 账号 / 口令：登录一次，检索与回传共用")
+                    .clicked()
+                {
+                    self.open_config();
                 }
                 // 同步状态：配置只在点「保存配置」时写回 toml（没有自动保存）
                 if self.dirty_now {
@@ -1319,13 +1824,325 @@ impl FindanyApp {
             // 三档模式各自的启动入口
             match self.mode {
                 WorkMode::Scan => self.start_scan(),
-                WorkMode::Filter => self.start_filter(),
+                WorkMode::Parse => self.start_filter(false),
+                WorkMode::Upload => self.start_filter(true),
                 WorkMode::Retry => self.start_retry(),
+                WorkMode::SnQuery => self.start_snquery(),
             }
         }
     }
 
     // ---------- 左侧配置面板 ----------
+
+    // ---------- 配置界面 / SHJ 登录态 ----------
+
+    /// 后台登录 SHJ（不阻塞 UI）：登录一次，在线检索与回传共用这个登录态
+    fn start_shj_login(&mut self) {
+        if self.login_rx.is_some() {
+            self.feedback("warn", "正在登录，稍等…");
+            return;
+        }
+        let base = self.cfg.shj_base_url.trim().to_string();
+        let user = self.cfg.shj_username.trim().to_string();
+        let pass = self.cfg.shj_password.clone();
+        let mode = self.cfg.shj_auth_mode.clone();
+        if !base.starts_with("http://") {
+            self.feedback("err", "服务端地址要以 http:// 开头");
+            return;
+        }
+        if user.is_empty() || pass.is_empty() {
+            self.feedback("err", "先填 SHJ 账号和口令，再点登录");
+            return;
+        }
+        let (tx, rx) = channel();
+        self.login_rx = Some(rx);
+        self.feedback("info", format!("正在登录 SHJ：{base}（账号 {user}）…"));
+        std::thread::spawn(move || {
+            use std::time::Duration as D;
+            let r = crate::core::snquery::SnClient::new(&base, D::from_secs(10))
+                .and_then(|mut c| {
+                    let info = c.login(&user, &pass, &mode)?;
+                    let account_type = {
+                        let t = info
+                            .user
+                            .as_ref()
+                            .map(|u| if u.account_type.is_empty() { u.source.clone() } else { u.account_type.clone() })
+                            .unwrap_or_default();
+                        if t.is_empty() {
+                            c.account_type()
+                        } else {
+                            t
+                        }
+                    };
+                    Ok(ShjSession {
+                        base_url: base.clone(),
+                        username: user.clone(),
+                        token: info.token.clone(),
+                        account_type,
+                        login_path: c.login_path().to_string(),
+                        at: Instant::now(),
+                    })
+                })
+                .map_err(|e| e.to_string());
+            let _ = tx.send(r);
+        });
+    }
+
+    fn poll_login(&mut self) {
+        let Some(rx) = &self.login_rx else { return };
+        match rx.try_recv() {
+            Ok(Ok(s)) => {
+                self.push_log(
+                    "ok",
+                    &format!(
+                        "SHJ 登录成功：{}（{}，{}）",
+                        s.username,
+                        if s.account_type.is_empty() { "账号类型未知" } else { &s.account_type },
+                        s.login_path
+                    ),
+                );
+                self.feedback("ok", format!("SHJ 已登录：{}（{}）", s.username, s.login_path));
+                self.shj_session = Some(s);
+                self.login_rx = None;
+                // 登录成功：整页切到项目配置（统一登录点的去向）
+                self.view = View::Config;
+                self.need_repaint = true;
+            }
+            Ok(Err(e)) => {
+                self.push_log("err", &format!("SHJ 登录失败：{e}"));
+                self.feedback("err", format!("SHJ 登录失败：{e}"));
+                self.login_rx = None;
+                self.need_repaint = true;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.need_repaint = true;
+            }
+            Err(_) => {
+                self.login_rx = None;
+                self.feedback("warn", "登录任务中断，请重试");
+            }
+        }
+    }
+
+    /// 当前可用的 SHJ token：服务端 + 账号与配置一致才算（改了就得重登）
+    fn shj_token(&self) -> Option<String> {
+        self.shj_session.as_ref().filter(|s| s.matches(&self.cfg)).map(|s| s.token.clone())
+    }
+
+    /// 统一入口：已登录 → 项目配置页；未登录 → 登录页
+    fn open_config(&mut self) {
+        self.view = if self.shj_token().is_some() {
+            self.cfg_sel = 1;
+            View::Config
+        } else {
+            View::Login
+        };
+    }
+
+    /// 统一登录页：账号口令在这里登录一次，成功后整页切到项目配置
+    fn login_form(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        ui.add_space(24.0);
+        ui.label(RichText::new("SHJ 登录").size(SIZE_TITLE).strong());
+        ui.label(theme::dim(
+            "统一登录点：登录后整个页面进入项目配置；在线检索与「SHJ服务器」回传共用这个登录态。",
+            p,
+        ));
+        ui.add_space(12.0);
+        egui::Grid::new("login_grid").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+            ui.label(RichText::new("服务端").size(SIZE_BODY).color(p.text2));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.cfg.shj_base_url)
+                    .desired_width(380.0)
+                    .hint_text("http://127.0.0.1:18081"),
+            );
+            ui.end_row();
+            ui.label(RichText::new("账号").size(SIZE_BODY).color(p.text2));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.cfg.shj_username)
+                    .desired_width(380.0)
+                    .hint_text("SHJ 账号 或 MES 账号"),
+            );
+            ui.end_row();
+            ui.label(RichText::new("口令").size(SIZE_BODY).color(p.text2));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.cfg.shj_password)
+                    .password(true)
+                    .desired_width(380.0)
+                    .hint_text("登录口令（只存本机 findany.toml）"),
+            );
+            ui.end_row();
+            ui.label(RichText::new("认证方式").size(SIZE_BODY).color(p.text2));
+            egui::ComboBox::from_id_salt("login_auth_mode")
+                .width(240.0)
+                .selected_text(match self.cfg.shj_auth_mode.as_str() {
+                    "shj" => "SHJ 账号（平台本地）",
+                    "mes" => "MES 账号（客户 MES）",
+                    _ => "自动（按账号类型选入口）",
+                })
+                .show_ui(ui, |ui| {
+                    for (label, val) in [
+                        ("自动（按账号类型选入口）", "auto"),
+                        ("SHJ 账号（平台本地）", "shj"),
+                        ("MES 账号（客户 MES）", "mes"),
+                    ] {
+                        ui.selectable_value(&mut self.cfg.shj_auth_mode, val.to_string(), label);
+                    }
+                });
+            ui.end_row();
+        });
+        ui.label(theme::dim("只支持 http://；两类账号互斥，用错入口服务端会 400 提示该换的接口", p));
+        let mut remember = self.cfg.remember_password;
+        if ui
+            .checkbox(&mut remember, RichText::new("保存密码，下次自动登录").size(SIZE_BODY))
+            .on_hover_text("勾上：口令随 findany.toml 保存，下次启动自动登录；取消：保存时清掉口令，每次手动登录")
+            .changed()
+        {
+            self.cfg.remember_password = remember;
+        }
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            let logging = self.login_rx.is_some();
+            if ui
+                .add_enabled(
+                    !logging,
+                    egui::Button::new(theme::body(if logging { "登录中…" } else { "登录" }, p))
+                        .min_size(egui::vec2(110.0, BTN_H + 2.0)),
+                )
+                .clicked()
+            {
+                self.start_shj_login();
+            }
+            if logging {
+                ui.spinner();
+            }
+            if ui
+                .add(egui::Button::new(theme::body("返回主界面", p)).min_size(egui::vec2(110.0, BTN_H)))
+                .clicked()
+            {
+                self.view = View::Main;
+            }
+            if self.shj_session.is_some()
+                && ui
+                    .add(egui::Button::new(theme::body("退出登录", p)).min_size(egui::vec2(96.0, BTN_H)))
+                    .clicked()
+            {
+                self.shj_session = None;
+                self.feedback("info", "已退出 SHJ 登录");
+            }
+        });
+        let (txt, color) = match &self.shj_session {
+            Some(s) if s.matches(&self.cfg) => (
+                format!(
+                    "已登录：{}（{}，{} 秒前）—— 可直接进入项目配置",
+                    s.username,
+                    if s.account_type.is_empty() { "账号类型未知" } else { &s.account_type },
+                    s.at.elapsed().as_secs()
+                ),
+                p.ok,
+            ),
+            Some(_) => ("已登录，但服务端/账号改过了：需重新登录".to_string(), p.warn),
+            None => ("未登录：登录成功后自动进入项目配置".to_string(), p.text2),
+        };
+        ui.label(RichText::new(txt).size(SIZE_SMALL).color(color));
+        ui.add_space(6.0);
+        ui.label(theme::dim("提示：回传目标选「视源客户服务器」时不用 SHJ 登录，那个目标用自己的 SecretKey", p));
+    }
+
+    /// 配置页左侧：通用配置 + 每个模式逐项配置（点一下切一个，右侧只显示该部分）
+    fn mode_list(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        ui.add_space(6.0);
+        ui.label(RichText::new("配置项").size(SIZE_BODY).strong());
+        ui.add_space(4.0);
+        let items: [Option<WorkMode>; 6] = [
+            None,
+            Some(WorkMode::Scan),
+            Some(WorkMode::Parse),
+            Some(WorkMode::Upload),
+            Some(WorkMode::Retry),
+            Some(WorkMode::SnQuery),
+        ];
+        for (i, m) in items.iter().enumerate() {
+            let label = m
+                .map(|x| x.label().to_string())
+                .unwrap_or_else(|| "通用配置".to_string());
+            let selected = self.cfg_sel == i;
+            if ui
+                .add(
+                    egui::Button::new(theme::body(label, p))
+                        .selected(selected)
+                        .min_size(egui::vec2(ui.available_width(), BTN_H)),
+                )
+                .clicked()
+                && !selected
+            {
+                self.cfg_sel = i;
+                if let Some(m) = m {
+                    self.switch_mode(*m);
+                }
+            }
+            ui.add_space(2.0);
+        }
+        ui.add_space(8.0);
+        ui.separator();
+        ui.label(theme::dim("逐个模式改，改完点右上「保存配置」写回 findany.toml", p));
+        ui.label(theme::dim("自动运行 / 运行参数 / 输出这类共用项在「通用配置」里，不再散落在每个模式里", p));
+    }
+
+    /// 配置页右侧：按左侧选中项渲染（模式配置 / 通用配置）
+    fn config_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        ui.add_space(4.0);
+        let title = if self.cfg_sel == 0 {
+            "项目配置 · 通用配置".to_string()
+        } else {
+            format!("项目配置 · {}", self.mode.label())
+        };
+        // 保存/返回统一在顶栏（与主界面同一个按钮、同一套「已保存/有改动」状态），页面里不再重复
+        ui.label(RichText::new(title).size(SIZE_HEAD).strong());
+        ui.separator();
+        let part = if self.cfg_sel == 0 {
+            SettingsPart::Common
+        } else {
+            SettingsPart::Mode
+        };
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            self.settings_body(ui, p, part);
+        });
+    }
+
+    /// 主界面左侧：**只保留必要搜索**（其余配置项都迁到「配置」里，登录后进入）
+    /// 回传目标多选（主界面左侧与配置页共用）
+    fn upload_target_checks(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        ui.horizontal_wrapped(|ui| {
+            row_label(ui, p, "回传目标");
+            let list = self.cfg.upload_target_list();
+            let mut has_int = list.iter().any(|t| t == "intunehelper");
+            let mut has_shj = list.iter().any(|t| t == "shj");
+            let mut changed = false;
+            if ui
+                .checkbox(&mut has_int, RichText::new("视源客户服务器").size(SIZE_BODY))
+                .changed()
+            {
+                changed = true;
+            }
+            if ui
+                .checkbox(&mut has_shj, RichText::new("SHJ服务器").size(SIZE_BODY))
+                .changed()
+            {
+                changed = true;
+            }
+            if changed {
+                let mut v: Vec<&str> = Vec::new();
+                if has_int {
+                    v.push("intunehelper");
+                }
+                if has_shj {
+                    v.push("shj");
+                }
+                // 两个都不勾 = 不合法：回落 SHJ，避免「选了但没目标」
+                self.cfg.upload_target = if v.is_empty() { "shj".into() } else { v.join(",") };
+            }
+        });
+    }
 
     fn config_panel(&mut self, ui: &mut egui::Ui, p: &Palette) {
         if !self.panel_open {
@@ -1334,21 +2151,30 @@ impl FindanyApp {
             }
             return;
         }
-        let app_dir = self.proc_dir.to_string_lossy().to_string();
-        let _ = app_dir;
-
-        // ---- 视图控制（都收在左侧，保证右侧只有「开始」「保存配置」）----
+        // 视图控制（非配置项，留在主界面）
         ui.horizontal_wrapped(|ui| {
-            if ui.add(egui::Button::new(theme::body(if self.panel_open { "收起面板" } else { "展开面板" }, p)).min_size(egui::vec2(0.0, BTN_H))).clicked() {
+            if ui
+                .add(egui::Button::new(theme::body(if self.panel_open { "收起面板" } else { "展开面板" }, p)).min_size(egui::vec2(0.0, BTN_H)))
+                .clicked()
+            {
                 self.panel_open = !self.panel_open;
             }
-            if ui.add(egui::Button::new(theme::body(if self.dark { "浅色主题" } else { "深色主题" }, p)).min_size(egui::vec2(0.0, BTN_H))).clicked() {
+            if ui
+                .add(egui::Button::new(theme::body(if self.dark { "浅色主题" } else { "深色主题" }, p)).min_size(egui::vec2(0.0, BTN_H)))
+                .clicked()
+            {
                 self.dark = !self.dark;
             }
-            if ui.add(egui::Button::new(theme::body(if self.log_open { "收起日志" } else { "运行日志" }, p)).min_size(egui::vec2(0.0, BTN_H))).clicked() {
+            if ui
+                .add(egui::Button::new(theme::body(if self.log_open { "收起日志" } else { "运行日志" }, p)).min_size(egui::vec2(0.0, BTN_H)))
+                .clicked()
+            {
                 self.log_open = !self.log_open;
             }
-            if ui.add(egui::Button::new(theme::body("重新载入", p)).min_size(egui::vec2(0.0, BTN_H))).clicked() {
+            if ui
+                .add(egui::Button::new(theme::body("重新载入", p)).min_size(egui::vec2(0.0, BTN_H)))
+                .clicked()
+            {
                 let path = crate::core::logfilter::autoconfig::config_path();
                 self.cfg = crate::core::logfilter::autoconfig::load_config(&path);
                 self.snapshot = self.cfg.clone();
@@ -1357,7 +2183,106 @@ impl FindanyApp {
         });
         ui.add_space(6.0);
 
-        // ---- 扫描目标 ----
+        // ---- 必要搜索（其余都在「配置」里）----
+        match self.mode {
+            WorkMode::SnQuery => {
+                ui.label(theme::dim("检索：SN / 批次号 / 工单号（逗号分隔，支持 * 通配）", p));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.cfg.shj_sn_list)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("SN / 批次号 / 工单号"),
+                );
+                ui.horizontal(|ui| {
+                    row_label(ui, p, "工站");
+                    ui.add(egui::TextEdit::singleline(&mut self.cfg.shj_station).desired_width(104.0).hint_text("全部"));
+                    row_label(ui, p, "平台");
+                    ui.add(egui::TextEdit::singleline(&mut self.cfg.shj_platform).desired_width(f32::INFINITY).hint_text("全部"));
+                });
+            }
+            WorkMode::Retry => {
+                ui.label(theme::dim("目录：递归找 filter_result.xlsx", p));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.cfg.root_dir)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("目录 / 文件路径"),
+                );
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new(theme::body("浏览目录…", p)).min_size(egui::vec2(96.0, BTN_H))).clicked() {
+                        if let Some(d) = pick_folder() {
+                            self.cfg.root_dir = d.to_string_lossy().to_string();
+                        }
+                    }
+                    if ui.add(egui::Button::new(theme::body("打开目录", p)).min_size(egui::vec2(88.0, BTN_H))).clicked() {
+                        let _ = open_path(&self.cfg.root_dir);
+                    }
+                });
+            }
+            _ => {
+                ui.label(theme::dim("目录：扫日志（也可直接选单个文件）", p));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.cfg.root_dir)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("目录 / 文件路径"),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add(egui::Button::new(theme::body("浏览目录…", p)).min_size(egui::vec2(96.0, BTN_H))).clicked() {
+                        if let Some(d) = pick_folder() {
+                            self.cfg.root_dir = d.to_string_lossy().to_string();
+                        }
+                    }
+                    if ui.add(egui::Button::new(theme::body("浏览文件…", p)).min_size(egui::vec2(96.0, BTN_H))).clicked() {
+                        if let Some(f) = pick_file() {
+                            self.cfg.root_dir = f.to_string_lossy().to_string();
+                        }
+                    }
+                    if ui.add(egui::Button::new(theme::body("打开目录", p)).min_size(egui::vec2(88.0, BTN_H))).clicked() {
+                        let _ = open_path(&self.cfg.root_dir);
+                    }
+                });
+                if self.mode == WorkMode::Scan {
+                    ui.horizontal(|ui| {
+                        row_label(ui, p, "关键字");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.cfg.keyword)
+                                .desired_width((ui.available_width() - 4.0).max(80.0))
+                                .hint_text("如 IT6563"),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        let inc = self.cfg.mode == "inc";
+                        if ui.add(egui::Button::new(theme::body("包含", p)).selected(inc).min_size(egui::vec2(76.0, BTN_H))).clicked() {
+                            self.cfg.mode = "inc".into();
+                        }
+                        if ui
+                            .add(egui::Button::new(theme::body("不包含", p)).selected(!inc).min_size(egui::vec2(76.0, BTN_H)))
+                            .clicked()
+                        {
+                            self.cfg.mode = "exc".into();
+                        }
+                    });
+                } else {
+                    log_type_combo(ui, p, &mut self.cfg.log_type);
+                }
+            }
+        }
+
+        // 回传档：左侧直接给「回传目标」（可多选），不用进配置页也能改
+        if matches!(self.mode, WorkMode::Upload | WorkMode::Retry) {
+            ui.add_space(6.0);
+            self.upload_target_checks(ui, p);
+        }
+
+    }
+
+    /// 全部项目配置（在「配置」窗口里、登录后显示）
+    fn settings_body(&mut self, ui: &mut egui::Ui, p: &Palette, part: SettingsPart) {
+        let app_dir = self.proc_dir.to_string_lossy().to_string();
+        let _ = app_dir;
+        ui.add_space(2.0);
+        ui.add_space(6.0);
+
+        // ---- 扫描目标（SN 在线查询不扫目录，这一组整块不显示）----
+        if part != SettingsPart::Common && self.mode != WorkMode::SnQuery {
         group(ui, p, "扫描目标", "目录或单个文件均可", |ui| {
             ui.horizontal(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.cfg.root_dir).desired_width(f32::INFINITY).hint_text("目录 / 文件路径"));
@@ -1393,10 +2318,12 @@ impl FindanyApp {
                 }
             });
             if enter_start {
-                if self.mode == WorkMode::Scan {
-                    self.start_scan();
-                } else {
-                    self.start_filter();
+                match self.mode {
+                    WorkMode::Scan => self.start_scan(),
+                    WorkMode::Parse => self.start_filter(false),
+                    WorkMode::Upload => self.start_filter(true),
+                    WorkMode::Retry => self.start_retry(),
+                    WorkMode::SnQuery => self.start_snquery(),
                 }
             }
             // 一眼看出填的是「文件」还是「目录」——两种走的是不同分支，选错了要当场知道。
@@ -1487,8 +2414,10 @@ impl FindanyApp {
                 ui.label(theme::dim(if self.cfg.extensions.is_empty() { "当前：全部文件（不按类型过滤）".to_string() } else { format!("当前：只处理 {} 这些类型", self.cfg.extensions.join(" / ")) }, p));
             }
         });
+        }
 
         // ---- 自动运行（左侧独立成组，一眼能看到）----
+        if part != SettingsPart::Mode {
         group(ui, p, "自动运行", "改完点「保存配置」写回 findany.toml", |ui| {
             let on = self.cfg.auto_start;
             let mut enable = on;
@@ -1506,50 +2435,134 @@ impl FindanyApp {
                     self.feedback("info", "已关闭「启动后自动运行」");
                 }
             }
-            if on {
-                ui.horizontal(|ui| {
-                    row_label(ui, p, "完成后倒计时");
-                    ui.add(egui::DragValue::new(&mut self.cfg.countdown_sec).range(3..=3600).suffix(" s"));
-                    let mut close = self.cfg.auto_close;
-                    if ui.checkbox(&mut close, RichText::new("归零自动关程序").size(SIZE_BODY)).changed() {
-                        self.cfg.auto_close = close;
-                    }
-                });
-                ui.label(theme::dim("下次启动生效；当前这轮不会自动开跑", p));
-            } else {
-                ui.label(theme::dim("当前关闭：打开程序后停在界面，点顶栏「开始」才跑", p));
-            }
+            // 「执行完倒计时自动关闭」统一放这里（模式配置里不再重复）
+            ui.horizontal(|ui| {
+                let mut close = self.cfg.auto_close;
+                if ui
+                    .checkbox(&mut close, RichText::new("执行完倒计时自动关闭").size(SIZE_BODY))
+                    .changed()
+                {
+                    self.cfg.auto_close = close;
+                }
+                row_label(ui, p, "倒计时");
+                ui.add(egui::DragValue::new(&mut self.cfg.countdown_sec).range(3..=3600).suffix(" s"));
+            });
+            ui.label(theme::dim(
+                if on {
+                    "下次启动生效：打开程序即自动开跑，跑完按上面的倒计时关程序"
+                } else {
+                    "当前关闭启动自动跑：打开程序后停在界面，点顶栏「开始」才跑；跑完按上面的倒计时关程序"
+                },
+                p,
+            ));
         });
+        }
 
         // ---- 通用扫描专属 ----
+        if part != SettingsPart::Common {
         if self.mode == WorkMode::Scan {
-            group(ui, p, "检索条件", "仅通用扫描", |ui| {
-                ui.horizontal(|ui| {
-                    row_label(ui, p, "关键字");
-                    ui.add(egui::TextEdit::singleline(&mut self.cfg.keyword).desired_width(f32::INFINITY));
-                });
-                ui.horizontal(|ui| {
-                    row_label(ui, p, "匹配模式");
-                    let inc = self.cfg.mode == "inc";
-                    if ui.add(egui::Button::new(theme::body("包含", p)).selected(inc).min_size(egui::vec2(72.0, BTN_H))).clicked() {
-                        self.cfg.mode = "inc".into();
-                    }
-                    if ui.add(egui::Button::new(theme::body("不包含", p)).selected(!inc).min_size(egui::vec2(72.0, BTN_H))).clicked() {
-                        self.cfg.mode = "exc".into();
-                    }
-                    ui.checkbox(&mut self.cfg.case_sensitive, RichText::new("大小写敏感").size(SIZE_BODY));
-                });
+            group(ui, p, "检索条件", "关键字/包含不包含在主界面，这里只留开关", |ui| {
+                ui.checkbox(&mut self.cfg.case_sensitive, RichText::new("关键字大小写敏感").size(SIZE_BODY));
             });
+        } else if self.mode == WorkMode::SnQuery {
+            // ---- SHJ 在线查询专属 ----
+            group(ui, p, "在线检索参数", "检索词/工站/平台在主界面", |ui| {
+                ui.horizontal(|ui| {
+                    row_label(ui, p, "数据类型");
+                    egui::ComboBox::from_id_salt("shj_data_type")
+                        .width(170.0)
+                        .selected_text(if self.cfg.shj_data_type == crate::core::snquery::DATA_LOG {
+                            "完整日志文件"
+                        } else {
+                            "测试数据"
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.cfg.shj_data_type,
+                                crate::core::snquery::DATA_TEST.to_string(),
+                                "测试数据",
+                            );
+                            ui.selectable_value(
+                                &mut self.cfg.shj_data_type,
+                                crate::core::snquery::DATA_LOG.to_string(),
+                                "完整日志文件",
+                            );
+                        });
+                });
+                ui.checkbox(&mut self.cfg.shj_auto_export, RichText::new("获取后自动导出").size(SIZE_BODY))
+                    .on_hover_text("默认开：查到记录就写 out\\<批次>\\sn_query_result.xlsx（完整日志另外逐条落 logs\\）");
+                ui.label(theme::dim(
+                    "完整日志文件：逐条下载平台存的原始 .log 到 out\\<批次>\\logs\\；测试数据：只出记录表",
+                    p,
+                ));
+                ui.horizontal_wrapped(|ui| {
+                    row_label(ui, p, "最多记录数");
+                    ui.add(egui::DragValue::new(&mut self.cfg.shj_limit).range(1..=10_000))
+                        .on_hover_text("每个检索词最多取多少条过站记录（1~10000；批次查询建议 10000）");
+                    row_label(ui, p, "超时");
+                    ui.add(
+                        egui::DragValue::new(&mut self.cfg.shj_timeout_sec)
+                            .speed(1.0)
+                            .range(1.0..=600.0)
+                            .suffix(" s"),
+                    );
+                });
+                ui.checkbox(
+                    &mut self.cfg.shj_offline_ok,
+                    RichText::new("查询失败不判 FAIL（断网只记日志、不拦产线）").size(SIZE_BODY),
+                )
+                .on_hover_text("默认关闭：查询失败要有人看到。产线无人值守场景可打开，失败只落日志与表格。");
+            });
+        } else if self.mode == WorkMode::Parse {
+            // 日志解析没有额外配置项：判型在主界面，倒计时在「通用配置」
         } else {
-            // ---- 日志筛选 / 回传专属 ----
-            let app_dir2 = self.proc_dir.to_string_lossy().to_string();
-            // 重传：回传口径只有 etest(OA3)、历史结果文件只有 xlsx，所以这两项各自都只有一个选项；
-            // 「启用数据回传」开关对它没意义（重传本身就是要传），也不显示。
+            // ---- 数据回传 / 历史结果重传专属：判型 + 回传参数（不显示「启用回传」开关：这两档必然回传）----
             let is_retry = self.mode == WorkMode::Retry;
-            let gtitle = if is_retry { "历史结果重传" } else { "日志筛选 / 回传" };
-            let ghint = if is_retry { "filter_result.xlsx" } else { "etest 系" };
+            let (gtitle, ghint) = if is_retry {
+                ("历史结果重传", "filter_result.xlsx")
+            } else {
+                ("数据回传", "解析 .log 后逐台回传")
+            };
             group(ui, p, gtitle, ghint, |ui| {
+                // 回传目标：可多选（勾几个就把同一台依次发给几个目标，同步回传）
+                ui.horizontal_wrapped(|ui| {
+                    row_label(ui, p, "回传目标");
+                    let list = self.cfg.upload_target_list();
+                    let mut has_int = list.iter().any(|t| t == "intunehelper");
+                    let mut has_shj = list.iter().any(|t| t == "shj");
+                    let mut changed = false;
+                    if ui
+                        .checkbox(&mut has_int, RichText::new("视源客户服务器").size(SIZE_BODY))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui
+                        .checkbox(&mut has_shj, RichText::new("SHJ服务器").size(SIZE_BODY))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if changed {
+                        let mut v: Vec<&str> = Vec::new();
+                        if has_int {
+                            v.push("intunehelper");
+                        }
+                        if has_shj {
+                            v.push("shj");
+                        }
+                        // 两个都不勾 = 不合法：回落 SHJ，避免「选了但没目标」
+                        self.cfg.upload_target = if v.is_empty() { "shj".into() } else { v.join(",") };
+                    }
+                });
+                let has_shj = self.cfg.upload_target_list().iter().any(|t| t == "shj");
+                let has_int = self.cfg.upload_target_list().iter().any(|t| t == "intunehelper");
+                ui.label(theme::dim(
+                    "可多选：同一台会依次发给选中的每个目标（同步回传）；勾哪个就显示哪个目标的参数",
+                    p,
+                ));
                 if is_retry {
+                    // 重传：历史结果文件只有 xlsx、回传口径只有 etest(OA3)，所以各自只有一个选项
                     ui.horizontal(|ui| {
                         row_label(ui, p, "回传类型");
                         let cur = self.cfg.types.first().cloned().unwrap_or_else(|| "etest(OA3)".to_string());
@@ -1563,70 +2576,121 @@ impl FindanyApp {
                             });
                     });
                 } else {
+                    // 解析出来的判型里，哪些参与回传（默认只回传 OA3）
                     ui.horizontal(|ui| {
-                        row_label(ui, p, "筛选类型");
-                        egui::ComboBox::from_id_salt("log_type")
-                            .width(220.0)
-                            .selected_text(match self.cfg.log_type.as_str() {
-                                "auto" => "自动识别",
-                                other => other,
-                            })
+                        row_label(ui, p, "回传类型");
+                        let cur = self.cfg.types.first().cloned().unwrap_or_else(|| "etest(OA3)".to_string());
+                        egui::ComboBox::from_id_salt("upload_type")
+                            .width(180.0)
+                            .selected_text(cur.as_str())
                             .show_ui(ui, |ui| {
                                 for (label, val) in [
-                                    ("自动识别", LogType::Auto.as_str()),
                                     ("etest(OA3)", LogType::EtestOa3.as_str()),
                                     ("etest", LogType::Etest.as_str()),
                                     ("e-autotest", LogType::Eautotest.as_str()),
                                     ("海格旧测试2", LogType::HegAutotest2.as_str()),
                                     ("海格旧测试3", LogType::HegAutotest3.as_str()),
                                 ] {
-                                    ui.selectable_value(&mut self.cfg.log_type, val.to_string(), label);
+                                    if ui.selectable_label(cur == val, label).clicked() {
+                                        self.cfg.types = vec![val.to_string()];
+                                    }
                                 }
                             });
                     });
-                    ui.checkbox(&mut self.cfg.enabled, RichText::new("启用数据回传（逐台调第三方 CLI）").size(SIZE_BODY));
                 }
                 ui.checkbox(&mut self.cfg.dry_run, RichText::new("dry-run（只组包校验，不调 CLI）").size(SIZE_BODY));
-                ui.checkbox(&mut self.cfg.auto_close, RichText::new("完成后倒计时自动关闭程序").size(SIZE_BODY));
-                ui.horizontal(|ui| {
-                    row_label(ui, p, "CLI 路径");
-                    // 输入框不能吃掉全部宽度：右边还有个「…」选文件按钮，
-                    // 以前按钮被顶出面板（用户看到的就是「文件按键看不全」）
-                    let btn_w = 38.0 + ui.spacing().item_spacing.x;
-                    let field_w = (ui.available_width() - btn_w).max(80.0);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.cfg.cli_path)
-                            .desired_width(field_w)
-                            .hint_text("留空=程序目录 intunehelper_cli.exe"),
-                    );
-                    if ui.add(egui::Button::new(theme::body("…", p)).min_size(egui::vec2(38.0, BTN_H))).clicked() {
-                        if let Some(f) = pick_file() {
-                            self.cfg.cli_path = f.to_string_lossy().to_string();
+                if has_shj {
+                    // SHJ 观星台：服务端 / 账号在「登录」里；这里配置工站名 / 工站码 / 兜底
+                    ui.horizontal(|ui| {
+                        row_label(ui, p, "工站名");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.cfg.upload_station_name)
+                                .desired_width(140.0)
+                                .hint_text("留空=取日志（如 FFT / IFT / OA3）"),
+                        )
+                        .on_hover_text(
+                            "上报的 station_name：必须命中平台「工站 → MES 连接映射」（OA3/IFT/FFT/BFT/BATTERY/PC外观/PC包装1…）。\n\
+                             留空 = 取日志自己的「工位任务」（task_tag），日志里没有才回落 OA3。",
+                        );
+                        row_label(ui, p, "工站码");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.cfg.upload_station_code)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("如 OA3→SHJ001（留空=不上报）"),
+                        )
+                        .on_hover_text(
+                            "上报的 details.legacy.station_code：留空不上报（平台不核对）；\n\
+                             填了就必须与平台映射里该工站的 station_code 一致，否则被 300 拦截。",
+                        );
+                    });
+                    ui.label(theme::dim(
+                        "工站名留空=跟随日志工位任务；工站码留空=不上报。批次 / 操作员取日志，缺失时用下面兜底",
+                        p,
+                    ));
+                    ui.horizontal(|ui| {
+                        row_label(ui, p, "批次号兜底");
+                        ui.add(egui::TextEdit::singleline(&mut self.cfg.upload_lot).desired_width(f32::INFINITY))
+                            .on_hover_text("日志里没有 mo_lot_no 时用这个值（可留空）");
+                    });
+                    ui.horizontal(|ui| {
+                        row_label(ui, p, "操作员兜底");
+                        ui.add(egui::TextEdit::singleline(&mut self.cfg.upload_operator).desired_width(f32::INFINITY))
+                            .on_hover_text("日志里没有 worker_no 时用这个值（可留空）");
+                    });
+                    ui.horizontal(|ui| {
+                        row_label(ui, p, "凭证覆盖");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.cfg.secret_key)
+                                .password(true)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("可留空：留空=用登录态；也可填 token"),
+                        );
+                    });
+                }
+                if has_int {
+                    // 视源客户服务器：通用 CLI（intunehelper_cli.exe）+ SecretKey + 参数模板
+                    ui.horizontal(|ui| {
+                        row_label(ui, p, "CLI 路径");
+                        // 输入框不能吃掉全部宽度：右边还有个「…」选文件按钮
+                        let btn_w = 38.0 + ui.spacing().item_spacing.x;
+                        let field_w = (ui.available_width() - btn_w).max(80.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.cfg.cli_path)
+                                .desired_width(field_w)
+                                .hint_text("留空=程序目录 intunehelper_cli.exe"),
+                        );
+                        if ui.add(egui::Button::new(theme::body("…", p)).min_size(egui::vec2(38.0, BTN_H))).clicked() {
+                            if let Some(f) = pick_file() {
+                                self.cfg.cli_path = f.to_string_lossy().to_string();
+                            }
                         }
-                    }
-                });
-                ui.horizontal(|ui| {
-                    row_label(ui, p, "SecretKey");
-                    ui.add(egui::TextEdit::singleline(&mut self.cfg.secret_key).password(true).desired_width(f32::INFINITY));
-                });
-                ui.horizontal(|ui| {
-                    row_label(ui, p, "参数模板");
-                    let te = egui::TextEdit::singleline(&mut self.cfg.args).desired_width(f32::INFINITY).hint_text("~secret_key~ / ~payload~ / ~sn~");
-                    ui.add(te).on_hover_text("占位符 ~key~：~secret_key~ / ~payload~ / 提取字段。含 ~payload~ 时走参数传 JSON，否则 payload 写 stdin");
-                });
-                let _ = app_dir2;
+                    });
+                    ui.horizontal(|ui| {
+                        row_label(ui, p, "SecretKey");
+                        ui.add(egui::TextEdit::singleline(&mut self.cfg.secret_key).password(true).desired_width(f32::INFINITY));
+                    });
+                    ui.horizontal(|ui| {
+                        row_label(ui, p, "参数模板");
+                        let te = egui::TextEdit::singleline(&mut self.cfg.args)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("~secret_key~ / ~payload~ / ~sn~");
+                        ui.add(te).on_hover_text(
+                            "占位符 ~key~：~secret_key~ / ~payload~ / 提取字段。含 ~payload~ 时走参数传 JSON，否则 payload 写 stdin",
+                        );
+                    });
+                }
                 ui.horizontal(|ui| {
                     row_label(ui, p, "超时");
                     ui.add(egui::DragValue::new(&mut self.cfg.timeout_sec).speed(1.0).range(5.0..=600.0).suffix(" s"));
                     row_label(ui, p, "重试");
                     ui.add(egui::DragValue::new(&mut self.cfg.max_retries).range(0..=10));
-                    row_label(ui, p, "倒计时");
-                    ui.add(egui::DragValue::new(&mut self.cfg.countdown_sec).range(3..=3600).suffix(" s"));
                 });
             });
         }
+        }
 
-        // ---- 运行参数 ----
+        // ---- 运行参数（并发/编码/内存这些是「扫目录」的旋钮，在线查询用不到）----
+        if part != SettingsPart::Mode && self.mode != WorkMode::SnQuery {
         group(ui, p, "运行参数", "", |ui| {
             ui.horizontal(|ui| {
                 row_label(ui, p, "并发线程");
@@ -1757,8 +2821,10 @@ impl FindanyApp {
                 ui.label(theme::dim("重启程序后生效（仅 Windows）", p));
             });
         });
+        }
 
         // ---- 输出 ----
+        if part != SettingsPart::Mode {
         group(ui, p, "输出", "批次目录 out/<时间>/", |ui| {
             ui.horizontal(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.cfg.out_dir).desired_width(f32::INFINITY).hint_text("留空=程序目录 out/"));
@@ -1774,6 +2840,7 @@ impl FindanyApp {
                 }
             });
         });
+        }
 
         // ---- 动作 ----
         // 操作反馈条：任何操作（点击/校验失败/启动中/完成/失败）都在这里出字，带级别配色
@@ -1796,17 +2863,20 @@ impl FindanyApp {
                 ui.label(RichText::new(&text).size(SIZE_SMALL).color(color));
             });
         }
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            // 开始/停止已移到顶栏（固定宽度，不被面板压缩）；这里只留次要动作
-            if ui.add(egui::Button::new(theme::body("打开程序目录", p)).min_size(egui::vec2(130.0, BTN_H + 2.0))).clicked() {
-                let _ = open_path(&self.proc_dir.to_string_lossy());
+        // 程序目录 / 字体 / 操作反馈：环境信息，只在「通用配置」出现（各模式页不重复）
+        if part != SettingsPart::Mode {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                // 开始/停止已移到顶栏（固定宽度，不被面板压缩）；这里只留次要动作
+                if ui.add(egui::Button::new(theme::body("打开程序目录", p)).min_size(egui::vec2(130.0, BTN_H + 2.0))).clicked() {
+                    let _ = open_path(&self.proc_dir.to_string_lossy());
+                }
+            });
+            ui.add_space(4.0);
+            ui.label(theme::dim(format!("程序目录：{}", self.proc_dir.display()), p));
+            if !self.font_note.is_empty() {
+                ui.label(theme::dim(format!("中文字体：{}", self.font_note), p));
             }
-        });
-        ui.add_space(4.0);
-        ui.label(theme::dim(format!("程序目录：{}", self.proc_dir.display()), p));
-        if !self.font_note.is_empty() {
-            ui.label(theme::dim(format!("中文字体：{}", self.font_note), p));
         }
     }
 }
@@ -1815,6 +2885,12 @@ impl FindanyApp {
     // ---------- 右侧结果区 ----------
 
     fn result_area(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        // 在线查询的行/统计口径与日志不同（没有文件、没有回传），单独一块渲染，
+        // 但用的仍是同一个 result_area 位置与同一套 stat/表格实现 —— 界面还是一套。
+        if self.mode == WorkMode::SnQuery {
+            self.sn_result_area(ui, p);
+            return;
+        }
         // 实时计数从共享句柄读（不受分批节流影响，进度条与统计数字始终跟手）
         // **两个模式共用这一条**：同一个句柄、同一份 progress
         let (live_done, live_total, live_pct, live_extracted, live_unknown, live_hit, live_miss, live_skip, running_secs) =
@@ -1834,10 +2910,12 @@ impl FindanyApp {
                     )
                 }
                 Running::Idle => (0, 0, 0.0, 0, 0, 0, 0, 0, 0.0),
+                // 在线查询在上面已经单独渲染（sn_result_area），这里只是让 match 合法
+                Running::SnQuery { .. } => (0, 0, 0.0, 0, 0, 0, 0, 0, 0.0),
             };
         // 重传是「每个 xlsx 一行」，计数口径与筛选一致（回传成功 / 失败），跟扫描的命中 / 未命中不搭边
         let is_retry = self.mode == WorkMode::Retry;
-        let is_filter = matches!(self.mode, WorkMode::Filter | WorkMode::Retry);
+        let is_filter = self.is_log_mode();
         let running = self.running();
         // 运行中读实时计数；结束后读 summary（三个模式的计数都在同一个 FilterSummary 里）
         let (a, b, c) = if running {
@@ -1885,6 +2963,7 @@ impl FindanyApp {
                     handle.idx_ready.load(Ordering::Relaxed),
                 ),
                 Running::Idle => (self.summary.idx_dirs, self.summary.idx_sub_dirs, self.summary.idx_dirs > 0),
+                Running::SnQuery { .. } => (0, 0, false),
             };
             if idx_dirs > 0 || idx_subs > 0 {
                 stat(
@@ -1895,8 +2974,8 @@ impl FindanyApp {
                     if idx_ready { p.text } else { p.warn },
                 );
             }
-            // 回传成功 / 失败：只在日志筛选模式重复显示（扫描没有回传概念；重传上面已经显示过）
-            if self.mode == WorkMode::Filter {
+            // 回传成功 / 失败：只在数据回传档重复显示（扫描没有回传概念；重传上面已经显示过）
+            if self.mode == WorkMode::Upload {
                 stat(ui, p, "回传成功", &up_ok.to_string(), p.ok);
                 stat(ui, p, "回传失败", &up_fail.to_string(), if up_fail > 0 { p.err } else { p.text2 });
             }
@@ -1964,7 +3043,7 @@ impl FindanyApp {
                 }
                 // 历史结果重传：**选目录 + 递归**（输出根→历次批次一次全跑）。
                 // 只重传「回传状态为空/失败/dry-run」的行，结果写回各自原 xlsx（写前自动备份）。
-                if self.mode == WorkMode::Filter
+                if self.mode == WorkMode::Upload
                     && ui
                         .add(egui::Button::new(theme::body("从历史结果重传", p)).min_size(egui::vec2(140.0, BTN_H)))
                         .on_hover_text(
@@ -1980,7 +3059,7 @@ impl FindanyApp {
         });
         ui.separator();
         if is_filter {
-            if self.cfg.enabled {
+            if self.upload_on() {
                 let s = &self.summary;
                 let ran = (s.upload_ok + s.upload_conflict + s.upload_fail) > 0;
                 let txt = if !self.running() && ran {
@@ -2028,6 +3107,125 @@ impl FindanyApp {
                 });
             }
         }
+    }
+
+    /// 「SN 在线查询」的结果区：统计条 + 进度 + 表格 + 导出（与另三档同一版式）。
+    ///
+    /// 统计直接按表格行数现算（行 = 一个 SN），所以「运行中」也在实时变，不需要额外的原子计数；
+    /// 进度条与当前 SN 从 worker 句柄读（不受事件通道堆积影响）。
+    fn sn_result_area(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let running = self.running();
+        let (done, total, cur_sn, cur_st, running_secs) = match &self.running {
+            Running::SnQuery { handle, t0, .. } => {
+                let (d, t, s, st) = handle.progress();
+                (d, t, s, st, t0.elapsed().as_secs_f64())
+            }
+            _ => (0, 0, String::new(), String::new(), 0.0),
+        };
+        // 行状态现算：已过站 / 未找到 / 查询失败；过站里再分通过 / 未通过
+        let (mut c_rec, mut c_none, mut c_err, mut c_pass, mut c_fail) = (0usize, 0usize, 0usize, 0usize, 0usize);
+        for r in &self.filter_items {
+            match sval(r, "state").as_str() {
+                "已过站" => {
+                    c_rec += 1;
+                    match sval(r, "result").as_str() {
+                        "通过" => c_pass += 1,
+                        "未通过" => c_fail += 1,
+                        _ => {}
+                    }
+                }
+                "未找到" => c_none += 1,
+                "查询失败" => c_err += 1,
+                _ => {}
+            }
+        }
+        let kw_total = crate::core::snquery::parse_sn_list(&self.cfg.shj_sn_list).len();
+        let elapsed = self.sn_out.as_ref().map(|o| o.elapsed).unwrap_or(0.0);
+        let (logs_ok, logs_missing, sns) = self
+            .sn_out
+            .as_ref()
+            .map(|o| (o.logs_ok, o.logs_missing, o.sns))
+            .unwrap_or((0, 0, 0));
+        ui.horizontal(|ui| {
+            stat(ui, p, "记录数", &c_rec.to_string(), p.ok);
+            stat(ui, p, "通过 / 未通过", &format!("{c_pass} / {c_fail}"), if c_fail > 0 { p.warn } else { p.ok });
+            stat(ui, p, "SN 台数", &sns.to_string(), p.info);
+            stat(ui, p, "未找到", &c_none.to_string(), p.text2);
+            stat(ui, p, "查询失败", &c_err.to_string(), if c_err > 0 { p.err } else { p.text2 });
+            if logs_ok + logs_missing > 0 {
+                stat(
+                    ui,
+                    p,
+                    "日志 下载/缺失",
+                    &format!("{logs_ok} / {logs_missing}"),
+                    if logs_missing > 0 { p.warn } else { p.ok },
+                );
+            }
+            stat(
+                ui,
+                p,
+                if running { "检索词 / 已完成" } else { "检索词" },
+                &if running { format!("{kw_total} / {done}") } else { kw_total.to_string() },
+                p.info,
+            );
+            stat(
+                ui,
+                p,
+                if running { "已用时" } else { "耗时" },
+                &format!("{:.2}s", if running { running_secs } else { elapsed }),
+                p.info,
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if running {
+                    if !cur_sn.is_empty() {
+                        ui.label(theme::dim(format!("当前：{cur_sn} {cur_st}"), p));
+                    }
+                    let pct = if total > 0 { done as f32 / total as f32 } else { 0.0 };
+                    ui.add(
+                        egui::ProgressBar::new(pct.clamp(0.0, 1.0))
+                            .desired_width(180.0)
+                            .text(format!("{done}/{total}")),
+                    );
+                } else if let Some(out) = &self.sn_out {
+                    // 收尾后把结论摆出来（与 R 行同口径）
+                    let (content, ok) = crate::core::snquery::verdict(out, self.cfg.shj_offline_ok);
+                    let _ = content;
+                    ui.label(
+                        RichText::new(if ok { "结论：PASS" } else { "结论：FAIL" })
+                            .size(SIZE_SMALL)
+                            .strong()
+                            .color(if ok { p.ok } else { p.err }),
+                    );
+                }
+            });
+        });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let mut follow = self.follow_tail;
+            if ui.checkbox(&mut follow, RichText::new("跟随最新（自动滚到底）").size(SIZE_SMALL)).changed() {
+                self.follow_tail = follow;
+            }
+            ui.label(theme::dim(
+                if running { "查询中：一行一个 SN，边查边出" } else { "结束后可自由滚动查看" },
+                p,
+            ));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let n = self.filter_items.len();
+                if ui
+                    .add_enabled(n > 0, egui::Button::new(theme::body("导出当前数据", p)).min_size(egui::vec2(130.0, BTN_H)))
+                    .on_hover_text("写成批次目录 + sn_query_result.xlsx（列与界面表格一致）")
+                    .clicked()
+                {
+                    self.export_now();
+                }
+                if ui.add(egui::Button::new(theme::body("打开输出目录", p)).min_size(egui::vec2(130.0, BTN_H))).clicked() {
+                    self.open_out_dir();
+                }
+            });
+        });
+        ui.separator();
+        let changed = self.rows_changed;
+        sn_table(ui, p, &self.filter_items, self.follow_tail, "sn_table", changed);
     }
 
     // ---------- 底部日志条 ----------
@@ -2174,14 +3372,44 @@ impl FindanyApp {
         let Some(sec) = self.countdown else { return };
         let mut close_now = false;
         let is_retry = self.mode == WorkMode::Retry;
-        let is_filter = matches!(self.mode, WorkMode::Filter | WorkMode::Retry);
+        let is_filter = self.is_log_mode();
+        let is_snq = self.mode == WorkMode::SnQuery;
         egui::Window::new("完成")
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                let title = if is_retry { "历史结果重传完成" } else if is_filter { "日志筛选完成" } else { "扫描完成" };
-                let sub = if is_retry {
+                let title = if is_snq {
+                    "在线检索完成"
+                } else if is_retry {
+                    "历史结果重传完成"
+                } else if self.mode == WorkMode::Parse {
+                    "日志解析完成"
+                } else if self.mode == WorkMode::Upload {
+                    "数据回传完成"
+                } else {
+                    "扫描完成"
+                };
+                let sub = if is_snq {
+                    // 在线检索没有「命中/回传」，结论看「记录 / SN / 未找到 / 失败 / 日志」
+                    match &self.sn_out {
+                        Some(o) => format!(
+                            "记录 {} 条（通过 {} / 未通过 {}），SN {} 台，未找到 {} / 查询失败 {}{}",
+                            o.records,
+                            o.passed,
+                            o.failed,
+                            o.sns,
+                            o.missing,
+                            o.errors,
+                            if o.logs_ok + o.logs_missing > 0 {
+                                format!("，日志 下载 {} / 缺失 {}", o.logs_ok, o.logs_missing)
+                            } else {
+                                String::new()
+                            }
+                        ),
+                        None => "在线检索完成".to_string(),
+                    }
+                } else if is_retry {
                     format!(
                         "回传 成功 {} / 冲突 {} / 失败 {}",
                         self.summary.upload_ok, self.summary.upload_conflict, self.summary.upload_fail
@@ -2231,6 +3459,31 @@ impl FindanyApp {
 /// 行内标签（自由函数：避免与 self.cfg 的借用冲突）
 fn row_label(ui: &mut egui::Ui, p: &Palette, text: &str) {
     ui.label(RichText::new(text).size(SIZE_BODY).color(p.text2));
+}
+
+/// 「判型」下拉（日志解析 / 数据回传两档共用；自由函数，避免与 self 借用冲突）
+fn log_type_combo(ui: &mut egui::Ui, p: &Palette, cur: &mut String) {
+    ui.horizontal(|ui| {
+        row_label(ui, p, "判型");
+        egui::ComboBox::from_id_salt("log_type")
+            .width(220.0)
+            .selected_text(match cur.as_str() {
+                "auto" => "自动识别",
+                other => other,
+            })
+            .show_ui(ui, |ui| {
+                for (label, val) in [
+                    ("自动识别", LogType::Auto.as_str()),
+                    ("etest(OA3)", LogType::EtestOa3.as_str()),
+                    ("etest", LogType::Etest.as_str()),
+                    ("e-autotest", LogType::Eautotest.as_str()),
+                    ("海格旧测试2", LogType::HegAutotest2.as_str()),
+                    ("海格旧测试3", LogType::HegAutotest3.as_str()),
+                ] {
+                    ui.selectable_value(cur, val.to_string(), label);
+                }
+            });
+    });
 }
 
 /// --uitest 的自证开关（每帧查环境变量太浪费，缓存一次）
@@ -2400,6 +3653,81 @@ pub fn render_scan_table_for_test(ui: &mut egui::Ui, items: &[ScanItem], follow:
     scan_table(ui, &p, &rows, follow, salt, true)
 }
 
+/// 回归自证：登录态属于全局，**切模式不得要求重新登录**。
+pub fn mode_switch_keeps_login_probe() -> bool {
+    let mut app = FindanyApp::new(SearchConfig::default(), std::path::PathBuf::from("."), String::new(), false);
+    app.cfg.shj_base_url = "http://127.0.0.1:18081".into();
+    app.cfg.shj_username = "shj".into();
+    app.shj_session = Some(ShjSession {
+        base_url: "http://127.0.0.1:18081".into(),
+        username: "shj".into(),
+        token: "shj_mock".into(),
+        account_type: "shj".into(),
+        login_path: "/api/auth/shj-login".into(),
+        at: Instant::now(),
+    });
+    let mut ok = app.shj_token().is_some();
+    for m in [
+        WorkMode::Parse,
+        WorkMode::Upload,
+        WorkMode::Retry,
+        WorkMode::SnQuery,
+        WorkMode::Scan,
+    ] {
+        app.switch_mode(m);
+        ok = ok && app.shj_token().is_some();
+    }
+    ok
+}
+
+/// 回归自证入口（--uitest 用）：渲染「统一登录页」与「项目配置页」（都不许 panic）。
+pub fn render_config_window_probe() {
+    for (view, logged_in) in [(View::Login, false), (View::Config, true)] {
+        let mut app = FindanyApp::new(
+            SearchConfig::default(),
+            std::path::PathBuf::from("."),
+            String::new(),
+            false,
+        );
+        app.view = view;
+        app.cfg.shj_base_url = "http://127.0.0.1:18081".into();
+        app.cfg.shj_username = "shj".into();
+        if logged_in {
+            app.shj_session = Some(ShjSession {
+                base_url: "http://127.0.0.1:18081".into(),
+                username: "shj".into(),
+                token: "mock-token".into(),
+                account_type: "shj".into(),
+                login_path: "/api/auth/shj-login".into(),
+                at: Instant::now(),
+            });
+        }
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1360.0, 800.0))),
+            ..Default::default()
+        };
+        ctx.begin_pass(input);
+        let p = theme::dark();
+        egui::Window::new("probe")
+            .fixed_size([1200.0, 800.0])
+            .show(&ctx, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    if view == View::Login {
+                        app.login_form(ui, &p);
+                    } else {
+                        app.config_page(ui, &p);
+                        // 通用配置 / 模式配置两种页面都过一遍
+                        app.cfg_sel = 1;
+                        app.config_page(ui, &p);
+                    }
+                });
+            });
+        let mut out = ctx.end_pass();
+        out.textures_delta.clear();
+    }
+}
+
 /// 回归自证入口（--uitest 用）：画一遍**历史结果重传**的结果表。
 /// 重传以前只是筛选模式里的一个按钮（走的是筛选表），独立成模式后这张表第一次真正上屏，
 /// 这里连同首帧 / 0 尺寸 / NaN 布局一起锁住。
@@ -2432,30 +3760,38 @@ pub fn render_retry_table_for_test(ui: &mut egui::Ui, follow: bool) -> (f32, f32
 /// 做法：给三个模式各自设一个专属目录 → 逐一切过去改成「本模式改过的值」→ 再切一轮，
 /// 返回第二轮读到的目录。期望 ["D:/edited-scan","D:/edited-filter","D:/edited-retry"]。
 pub fn mode_switch_probe(app: &mut FindanyApp) -> Vec<String> {
-    let mut modes = [app.cfg.clone(), app.cfg.clone(), app.cfg.clone()];
-    for (i, key) in ["scan", "filter", "retry"].iter().enumerate() {
+    // 第 5 槽（snquery）不参与这个探针：它没有「扫描目标目录」这一项，
+    // 但仍要把数组补齐 5 份（切模式用的槽位与 mode_idx 一一对应）。
+    let mut modes = [
+        app.cfg.clone(),
+        app.cfg.clone(),
+        app.cfg.clone(),
+        app.cfg.clone(),
+        app.cfg.clone(),
+    ];
+    for (i, key) in ["scan", "parse", "upload", "retry"].iter().enumerate() {
         modes[i].root_dir = format!("D:/only-{key}");
         modes[i].work_mode = (*key).to_string();
     }
     app.set_mode_cfgs(modes);
-    for m in [WorkMode::Scan, WorkMode::Filter, WorkMode::Retry] {
+    for m in [WorkMode::Scan, WorkMode::Parse, WorkMode::Upload, WorkMode::Retry] {
         app.switch_mode(m);
         app.cfg.root_dir = format!("D:/edited-{}", m.key());
     }
     let mut seen = Vec::new();
-    for m in [WorkMode::Scan, WorkMode::Filter, WorkMode::Retry] {
+    for m in [WorkMode::Scan, WorkMode::Parse, WorkMode::Upload, WorkMode::Retry] {
         app.switch_mode(m);
         seen.push(app.cfg.root_dir.clone());
     }
-    // 结果数据也要按模式独立：给「日志筛选」塞两行 → 切到扫描必须为空 → 切回来两行还在
-    app.switch_mode(WorkMode::Filter);
+    // 结果数据也要按模式独立：给「日志解析」塞两行 → 切到扫描必须为空 → 切回来两行还在
+    app.switch_mode(WorkMode::Parse);
     app.filter_items = vec![mode_probe_row("D:/probe-a.log"), mode_probe_row("D:/probe-b.log")];
     app.rebuild_filter_index();
     app.switch_mode(WorkMode::Scan);
     let scan_rows = app.filter_items.len();
-    app.switch_mode(WorkMode::Filter);
+    app.switch_mode(WorkMode::Parse);
     let back_rows = app.filter_items.len();
-    seen.push(format!("rows_scan={scan_rows}_filter={back_rows}"));
+    seen.push(format!("rows_scan={scan_rows}_parse={back_rows}"));
     seen
 }
 
@@ -2512,11 +3848,12 @@ fn pick_folder() -> Option<std::path::PathBuf> {
 /// 单个文件失败不中断其余（末尾把失败的文件名列出来），否则一个坏表就挡住整批。
 fn run_retry_job(
     paths: &[String],
-    profile: &crate::core::logfilter::uploader::UploadProfile,
+    profiles: &[crate::core::logfilter::uploader::UploadProfile],
     dry_run: bool,
 ) -> anyhow::Result<String> {
     use crate::core::logfilter::retry;
-    use crate::core::logfilter::uploader::{ST_CONFLICT, ST_DRY_RUN, ST_OK};
+    use crate::core::logfilter::uploader::{UploadProfile, ST_CONFLICT, ST_DRY_RUN, ST_EXISTS, ST_FAIL, ST_OK};
+    let profile: UploadProfile = profiles.first().cloned().unwrap_or_default();
     let mut files_ok = 0usize;
     let mut files_fail: Vec<String> = Vec::new();
     let mut files_no_target = 0usize;
@@ -2538,7 +3875,7 @@ fn run_retry_job(
             }
         };
         // 口径与界面重传一致：只看「判型 OA3 + 数据完整」，不看上次回传状态
-        let (targets, skipped_rows) = retry::retry_targets(profile, &sheet);
+        let (targets, skipped_rows) = retry::retry_targets(&profile, &sheet);
         if targets.is_empty() && skipped_rows.is_empty() {
             files_no_target += 1;
             continue;
@@ -2557,9 +3894,44 @@ fn run_retry_job(
             })
             .collect();
         for row in sheet.rows.iter().filter(|r| targets.contains(&r.excel_row)) {
-            let fields = retry::retry_one(profile, row, dry_run, &|_, _| {});
+            // 多选目标：同一台依次发给每个目标，任一失败即整体失败
+            let mut merged: Option<serde_json::Map<String, serde_json::Value>> = None;
+            let mut statuses: Vec<String> = Vec::new();
+            let mut errs: Vec<String> = Vec::new();
+            for p in profiles {
+                let f = retry::retry_one(p, row, dry_run, &|_, _| {});
+                let st = f.get("_status").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                if st != ST_OK && st != ST_DRY_RUN && st != ST_CONFLICT && st != ST_EXISTS && st != retry::ST_SKIP {
+                    let e = f.get("upload_error").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    if !e.is_empty() {
+                        errs.push(format!("{}：{}", p.target_label, e));
+                    }
+                }
+                statuses.push(st);
+                if merged.is_none() {
+                    merged = Some(f);
+                }
+            }
+            let mut fields = merged.unwrap_or_default();
+            let final_status = if statuses.iter().any(|s| s == ST_FAIL) {
+                ST_FAIL.to_string()
+            } else if statuses.iter().any(|s| s == ST_CONFLICT) {
+                ST_CONFLICT.to_string()
+            } else if statuses.iter().any(|s| s == ST_EXISTS) {
+                ST_EXISTS.to_string()
+            } else if !statuses.is_empty() && statuses.iter().all(|s| s == ST_DRY_RUN) {
+                ST_DRY_RUN.to_string()
+            } else if !statuses.is_empty() && statuses.iter().all(|s| s == retry::ST_SKIP) {
+                retry::ST_SKIP.to_string()
+            } else {
+                ST_OK.to_string()
+            };
+            fields.insert("_status".into(), Value::String(final_status));
+            if !errs.is_empty() {
+                fields.insert("upload_error".into(), Value::String(errs.join("；")));
+            }
             match fields.get("_status").and_then(|v| v.as_str()).unwrap_or("") {
-                ST_OK => ok += 1,
+                ST_OK | ST_EXISTS => ok += 1,
                 ST_CONFLICT => conflict += 1,
                 ST_DRY_RUN => dry += 1,
                 _ => fail += 1,
@@ -2702,6 +4074,8 @@ fn rows_table(
     rows_changed: bool,
     // 这一列渲染成可点链接（点一下就用资源管理器打开该格的文本 = 目录路径）；None = 普通列
     link_col: Option<usize>,
+    // 鼠标悬浮时显示的明细（返回空串=不弹）
+    hover: Option<&dyn Fn(usize, usize) -> String>,
     cell: &dyn Fn(usize, usize, &Palette) -> (String, Color32),
 ) -> (f32, f32, f32, f32) {
     // 供 --uitest 断言「跟随最新时每帧都精确贴底、且 offset 单调不减」
@@ -2761,7 +4135,13 @@ fn rows_table(
                                     }
                                     r.on_hover_text("点击打开这个目录");
                                 } else {
-                                    ui.label(RichText::new(txt).size(SIZE_BODY).color(color));
+                                    let resp = ui.label(RichText::new(txt).size(SIZE_BODY).color(color));
+                                    if let Some(h) = hover {
+                                        let detail = h(i, c);
+                                        if !detail.trim().is_empty() {
+                                            resp.on_hover_text(detail);
+                                        }
+                                    }
                                 }
                             });
                         }
@@ -2807,7 +4187,7 @@ fn scan_table(ui: &mut egui::Ui, p: &Palette, rows: &[Map<String, Value>], follo
         ("修改时间", 160.0, 54.0),
         ("编码", 96.0, 54.0),
     ];
-    rows_table(ui, p, &COLS, rows.len(), follow, scroll_id, rows_changed, Some(2), &|i, c, p| {
+    rows_table(ui, p, &COLS, rows.len(), follow, scroll_id, rows_changed, Some(2), None, &|i, c, p| {
         let r = &rows[i];
         match c {
             0 => ((i + 1).to_string(), p.text),
@@ -2858,7 +4238,7 @@ fn retry_table(ui: &mut egui::Ui, p: &Palette, rows: &[Map<String, Value>], foll
         ("状态", "state", 150.0),
         ("错误", "error", 260.0),
     ];
-    rows_table(ui, p, &layout_of(&COLS), rows.len(), follow, scroll_id, rows_changed, Some(2), &|i, c, p| {
+    rows_table(ui, p, &layout_of(&COLS), rows.len(), follow, scroll_id, rows_changed, Some(2), None, &|i, c, p| {
         if c == 0 {
             return ((i + 1).to_string(), p.text);
         }
@@ -2892,7 +4272,7 @@ fn retry_table(ui: &mut egui::Ui, p: &Palette, rows: &[Map<String, Value>], foll
 #[allow(clippy::type_complexity)]
 fn filter_table(ui: &mut egui::Ui, p: &Palette, items: &[Map<String, Value>], follow: bool, scroll_id: &str, rows_changed: bool) -> (f32, f32, f32, f32) {
     // (表头, 取值键, 初始列宽)；渲染全部走 rows_table（与通用扫描同一份实现）
-    const COLS: [(&str, &str, f32); 14] = [
+    const COLS: [(&str, &str, f32); 15] = [
         ("序号", "idx", 52.0),
         ("文件", "log_file", 260.0),
         ("判型", "detected_type", 110.0),
@@ -2907,9 +4287,12 @@ fn filter_table(ui: &mut egui::Ui, p: &Palette, items: &[Map<String, Value>], fo
         ("request_id", "request_id", 170.0),
         ("提取错误", "error", 200.0),
         ("回传错误", "upload_error", 240.0),
+        ("回传明细", "upload_detail", 260.0),
     ];
     let layout: Vec<(&str, f32, f32)> = layout_of(&COLS);
-    rows_table(ui, p, &layout, items.len(), follow, scroll_id, rows_changed, None, &|i, c, p| {
+    // 鼠标悬浮单元格时显示回传明细（服务器返回的 record_id / log_status / message 等）
+    let hover_detail = |i: usize, _c: usize| sval(&items[i], "upload_detail");
+    rows_table(ui, p, &layout, items.len(), follow, scroll_id, rows_changed, None, Some(&hover_detail), &|i, c, p| {
         if c == 0 {
             return ((i + 1).to_string(), p.text);
         }
@@ -2922,11 +4305,66 @@ fn filter_table(ui: &mut egui::Ui, p: &Palette, items: &[Map<String, Value>], fo
         };
         let color = match key {
             "upload_state" | "extract_state" => match v.as_str() {
-                "成功" => p.ok,
-                "失败" => p.err,
+                "成功" | "PASS" | "已过站" => p.ok,
+                "失败" | "FAIL" | "过站失败" => p.err,
+                "已存在记录" => p.warn,
                 "冲突(人工)" => p.warn,
                 _ => p.text,
             },
+            _ => p.text,
+        };
+        (truncate(&v, 64), color)
+    })
+}
+
+/// **SN 在线查询**结果表：一行 = 一个 SN。
+///
+/// 列定义与 Excel 导出共用 `core::snquery::sn_cols()`（改列只改那一处，界面与产物不会对不上）；
+/// 渲染复用 `rows_table`（与扫描/筛选/重传同一份实现，滚动、跟随最新、探针行为都一致）。
+#[allow(clippy::type_complexity)]
+fn sn_table(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    rows: &[Map<String, Value>],
+    follow: bool,
+    scroll_id: &str,
+    rows_changed: bool,
+) -> (f32, f32, f32, f32) {
+    let cols = crate::core::snquery::sn_cols();
+    let widths: Vec<(&str, f32, f32)> = cols
+        .iter()
+        .map(|(h, _)| {
+            let w = match *h {
+                "SN" => 250.0,
+                "工站" => 170.0,
+                "说明" => 240.0,
+                "方案版本" => 190.0,
+                "最近时间" => 150.0,
+                _ => 92.0,
+            };
+            (*h, w, 54.0)
+        })
+        .collect();
+    rows_table(ui, p, &widths, rows.len(), follow, scroll_id, rows_changed, None, None, &|i, c, p| {
+        if c == 0 {
+            return ((i + 1).to_string(), p.text);
+        }
+        let key = cols[c].1;
+        let v = sval(&rows[i], key);
+        let color = match key {
+            "state" => match v.as_str() {
+                "已测" => p.ok,
+                "查询失败" => p.err,
+                "未测" => p.text2,
+                _ => p.text,
+            },
+            "result" => match v.as_str() {
+                "通过" => p.ok,
+                "未通过" => p.err,
+                _ => p.text,
+            },
+            "sn" => p.brand,
+            "error" if !v.is_empty() => p.warn,
             _ => p.text,
         };
         (truncate(&v, 64), color)
@@ -2974,6 +4412,19 @@ impl eframe::App for FindanyApp {
         // UI 线程登记一次：后台 I/O 辅助函数靠它把「在 UI 线程里做 I/O」当场断言出来
         crate::core::app_dir::mark_ui_thread();
         self.poll_job();
+        self.poll_login();
+        // 勾了「保存密码，下次自动登录」：启动时自动登一次（失败就停在主界面，可手动登录）
+        if !self.auto_login_tried {
+            self.auto_login_tried = true;
+            let ready = self.cfg.remember_password
+                && !self.cfg.shj_base_url.trim().is_empty()
+                && !self.cfg.shj_username.trim().is_empty()
+                && !self.cfg.shj_password.is_empty();
+            if ready && self.shj_session.is_none() && self.login_rx.is_none() {
+                self.push_log("info", "记住口令：启动自动登录 SHJ…");
+                self.start_shj_login();
+            }
+        }
         egui::Panel::top("topbar").show(ui, |ui| {
             ui.add_space(2.0);
             self.top_bar(ui, &p);
@@ -2982,22 +4433,47 @@ impl eframe::App for FindanyApp {
         egui::Panel::bottom("logbar").show(ui, |ui| {
             self.log_bar(ui, &p);
         });
-        let panel_w = if self.panel_open { PANEL_W } else { PANEL_W_FOLDED };
-        egui::Panel::left("cfg")
-            .resizable(self.panel_open)
-            .default_size(panel_w)
-            .size_range(Rangef::new(
-                if self.panel_open { 360.0 } else { PANEL_W_FOLDED },
-                if self.panel_open { 680.0 } else { PANEL_W_FOLDED },
-            ))
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    self.config_panel(ui, &p);
+        match self.view {
+            View::Main => {
+                let panel_w = if self.panel_open { PANEL_W } else { PANEL_W_FOLDED };
+                egui::Panel::left("cfg")
+                    .resizable(self.panel_open)
+                    .default_size(panel_w)
+                    .size_range(Rangef::new(
+                        if self.panel_open { 360.0 } else { PANEL_W_FOLDED },
+                        if self.panel_open { 680.0 } else { PANEL_W_FOLDED },
+                    ))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                            self.config_panel(ui, &p);
+                        });
+                    });
+                egui::CentralPanel::default().show(ui, |ui| {
+                    self.result_area(ui, &p);
                 });
-            });
-        egui::CentralPanel::default().show(ui, |ui| {
-            self.result_area(ui, &p);
-        });
+            }
+            View::Login => {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                        self.login_form(ui, &p);
+                    });
+                });
+            }
+            View::Config => {
+                egui::Panel::left("cfglist")
+                    .resizable(false)
+                    .default_size(260.0)
+                    .size_range(Rangef::new(240.0, 320.0))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                            self.mode_list(ui, &p);
+                        });
+                    });
+                egui::CentralPanel::default().show(ui, |ui| {
+                    self.config_page(ui, &p);
+                });
+            }
+        }
         self.log_window(&ctx, &p);
         self.countdown_window(&ctx, &p);
         self.resume_window(&ctx, &p);
@@ -3011,8 +4487,14 @@ impl eframe::App for FindanyApp {
                 // 自动运行也要能跑「历史结果重传」——以前这里只有 scan/filter 两档，
                 // 配了 work_mode=retry 的机器一开启自动运行就跑成了日志筛选（把输出目录当日志目录扫）
                 self.start_retry();
+            } else if self.mode == WorkMode::SnQuery {
+                // 同理：配了 work_mode=snquery 的机器必须真的去查平台，不能回落成日志筛选
+                self.start_snquery();
+            } else if self.mode == WorkMode::Parse {
+                self.start_filter(false);
             } else {
-                self.start_filter();
+                // 数据回传档：解析 .log 后逐台回传（--auto / auto_start 也要真的回传）
+                self.start_filter(true);
             }
         }
         // 倒计时归零：关窗退出

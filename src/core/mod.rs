@@ -8,3 +8,5 @@ pub mod lru_pool;
 pub mod mem_guard;
 pub mod result;
 pub mod scanner;
+/// SHJ 观星台在线测试结果查询（按 SN 直查，不扫日志目录）
+pub mod snquery;
