@@ -889,7 +889,7 @@ fn render_shj(app: &mut App, ui: &mut egui::Ui) {
   }
 
   section(ui, "🛰 在线测试（SHJ 观星台）", |ui| {
-    ui.label("服务端地址（只支持 http://，厂内局域网直连 / 反代地址）");
+    ui.label("服务端地址（支持 http:// 与 https://，如 https://api.heg-shj.com）");
     ui.text_edit_singleline(&mut app.cfg.shj.base_url);
     ui.label("登录账号（平台只读账号，或 MES 账号）");
     ui.text_edit_singleline(&mut app.cfg.shj.username);

@@ -79,6 +79,30 @@ pub const ST_DRY_RUN: &str = "dry_run";
 /// 平台返回 HTTP 300（CLI 退出码 12），但不是故障——界面按「已存在记录」黄色显示。
 pub const ST_EXISTS: &str = "exists";
 
+/// 视源客户服务器固定只接收 OA3 数据（无论 SHJ 的 types 怎么选）。
+pub const INTUNE_ACCEPTED_TYPE: &str = "etest(OA3)";
+/// SHJ 自动识别（types=["auto"]）时认可的已识别判型。
+pub const KNOWN_TYPES: [&str; 6] = ["etest(OA3)", "etest", "e-autotest", "海格旧测试2", "海格旧测试3", "视源测试3"];
+
+/// 某行判型是否允许发给指定目标（单一事实源；engine 按目标逐行路由用）。
+/// - `intunehelper`（视源客户服务器）：只接收 `etest(OA3)`；
+/// - `shj`：`cfg_types` 含 `auto` → 全部已识别判型；否则仅 `cfg_types` 里显式列出的判型；
+/// - 其它 / 空 target_key：不接受（未选目标不静默回落）。
+pub fn target_accepts_type(target_key: &str, detected_type: &str, cfg_types: &[String]) -> bool {
+    match target_key {
+        "intunehelper" => detected_type == INTUNE_ACCEPTED_TYPE,
+        "shj" => {
+            let auto = cfg_types.iter().any(|t| t.trim().eq_ignore_ascii_case("auto"));
+            if auto {
+                KNOWN_TYPES.contains(&detected_type)
+            } else {
+                cfg_types.iter().any(|t| t == detected_type)
+            }
+        }
+        _ => false,
+    }
+}
+
 /// 判定一条平台/CLI 的拦截文案是不是「已有过站记录（重复过站）」。
 /// 规范 §4.3 原文：「…在工站 X 已有过站记录（…，记录 …）；重复过站已拦截 —— 如需重测请…删除原记录…」
 /// 其它 300（未映射 / 缺工站编码 / 未绑定 MES / 缺核心项）仍算「过站失败」。
@@ -122,6 +146,20 @@ pub fn default_field_map() -> Vec<(String, String)> {
         ("apps_json", "apps_json"),
         ("oa3_item_json", "oa3_item_json"),
         ("log_file", "log_file"),
+        // 自识别类型 + 各类型通用/设备/结果字段（2026-12-19）：CLI 据此按判型组 SHJ 记录
+        ("detected_type", "detected_type"),
+        ("production_num", "production_num"),
+        ("system_sn", "system_sn"),
+        ("board_sn", "board_sn"),
+        ("uuid", "uuid"),
+        ("os_key", "os_key"),
+        ("bios_version", "bios_version"),
+        ("lan", "lan"),
+        ("wifilan", "wifilan"),
+        ("bluetooth", "bluetooth"),
+        ("oa3_key", "oa3_key"),
+        ("oa3_id", "oa3_id"),
+        ("json_status", "json_status"),
         // OA3 解析字段（filter_result.xlsx 明细里的解析列）→ 随 payload 交给 SHJ CLI，
         // 由 CLI 追加成 details.apps 里的「解析项」（保留原始测试项/核心项的同时把解析结果显示出来）
         ("oa3_result", "oa3_result"),
@@ -148,6 +186,8 @@ pub fn default_field_map() -> Vec<(String, String)> {
 pub struct UploadProfile {
     /// 目标名（多选回传时用于日志与错误里区分「视源客户服务器 / SHJ服务器」）
     pub target_label: String,
+    /// 目标 key：`intunehelper`（视源客户服务器）| `shj`（SHJ服务器）；路由/凭证隔离只认 key，不靠中文 label。
+    pub target_key: String,
     pub cli_path: String,
     /// 占位符 ~key~ 仿 etest rkey
     pub args: String,
@@ -180,6 +220,7 @@ impl Default for UploadProfile {
     fn default() -> Self {
         Self {
             target_label: String::new(),
+            target_key: String::new(),
             cli_path: String::new(),
             args: "upload --stdin --secret-key ~secret_key~".into(),
             extra_vars: Vec::new(),
@@ -232,10 +273,22 @@ pub fn build_payload(fields: &Map<String, Value>, field_map: &[(String, String)]
     out
 }
 
+/// 按日志判型决定「回传前必须齐全」的字段：
+/// - OA3（含旧 payload 没带 detected_type 的兼容场景）：沿用原四字段；
+/// - 其他已识别类型：只需 SN（批次号由 CLI 校验并给出明确错误；历史重传 xlsx 可能没有批次列）。
+pub fn required_fields_for(detected_type: &str) -> Vec<&'static str> {
+    if detected_type.trim().is_empty() || detected_type.trim() == "etest(OA3)" {
+        REQUIRED_FIELDS.to_vec()
+    } else {
+        vec!["serial_number"]
+    }
+}
+
 pub fn missing_fields(payload: &Map<String, Value>) -> Vec<String> {
-    REQUIRED_FIELDS
-        .iter()
-        .filter(|k| payload.get(**k).and_then(|v| v.as_str()).map(|s| s.is_empty()).unwrap_or(true))
+    let dt = payload.get("detected_type").and_then(|v| v.as_str()).unwrap_or("");
+    required_fields_for(dt)
+        .into_iter()
+        .filter(|k| payload.get(*k).and_then(|v| v.as_str()).map(|s| s.is_empty()).unwrap_or(true))
         .map(|s| s.to_string())
         .collect()
 }
@@ -251,6 +304,8 @@ pub fn apply_payload_overrides(payload: &mut Map<String, Value>, profile: &Uploa
     if let Some(st) = profile.station_override.as_deref() {
         if !st.trim().is_empty() {
             payload.insert("station".into(), Value::String(st.trim().to_string()));
+            // 标记「工站是配置显式强制」：CLI 对 OA3 判型默认回落 OA3，但用户显式配置的工站仍优先
+            payload.insert("station_forced".into(), Value::String("True".into()));
         }
     }
     if !profile.station_code.trim().is_empty() {
@@ -563,6 +618,7 @@ pub fn run_upload(
                 _ => String::new(),
             };
             for (k, label) in [
+                ("log_type", "判型"),
                 ("record_id", "记录ID"),
                 ("log_status", "服务器日志状态"),
                 ("log_note", "服务器备注"),
@@ -728,6 +784,34 @@ mod tests {
         assert_eq!(payload.get("worker_no"), Some(&json!("OP-LOG")));
     }
 
+    /// 2026-12-19 自识别类型：缺字段校验按判型区分；非 OA3 不再要求 OA3 四字段。
+    #[test]
+    fn required_fields_depend_on_detected_type() {
+        let oa3 = required_fields_for("etest(OA3)");
+        assert!(oa3.contains(&"hardware_hash") && oa3.contains(&"product_key_id"));
+        assert!(required_fields_for("").contains(&"hardware_hash"), "旧 payload 无判型按 OA3 兼容");
+        for t in ["etest", "e-autotest", "海格旧测试2", "海格旧测试3", "视源测试3"] {
+            assert_eq!(required_fields_for(t), vec!["serial_number"], "{t}");
+        }
+    }
+
+    #[test]
+    fn auto_type_payload_carries_detected_type_and_generic_fields() {
+        let p = UploadProfile::default();
+        let f = fields(serde_json::json!({
+            "sn": "SN-G1", "task_tag": "FFT", "detected_type": "e-autotest",
+            "mo_lot_no": "LOT-G1", "json_status": "Pass", "system_sn": "SYS-1",
+            "lan": "AA-BB-CC-DD-EE-FF", "duration_ms": "1200"
+        }));
+        let payload = build_payload(&f, &p.field_map);
+        assert_eq!(payload.get("detected_type"), Some(&serde_json::json!("e-autotest")));
+        assert_eq!(payload.get("station"), Some(&serde_json::json!("FFT")));
+        assert_eq!(payload.get("system_sn"), Some(&serde_json::json!("SYS-1")));
+        assert_eq!(payload.get("lan"), Some(&serde_json::json!("AA-BB-CC-DD-EE-FF")));
+        assert_eq!(payload.get("json_status"), Some(&serde_json::json!("Pass")));
+        assert!(missing_fields(&payload).is_empty(), "非 OA3 只需 SN+批次: {:?}", missing_fields(&payload));
+    }
+
     /// SHJ 目标参数模板：~base_url~ / ~secret_key~ 必须被渲染，站点参数带 OA3
     #[test]
     fn shj_args_render_base_and_secret() {
@@ -742,5 +826,57 @@ mod tests {
             args,
             vec!["upload", "--stdin", "--secret-key", "u:p", "--base", "http://10.0.0.9:18081", "--station", "OA3"]
         );
+    }
+
+    /// 视源客户服务器永远只接收 etest(OA3)：不管 SHJ 的 types 怎么选（auto / 其它判型）。
+    #[test]
+    fn intune_only_accepts_oa3() {
+        for types in [vec!["auto".to_string()], vec!["e-autotest".to_string()], vec!["etest(OA3)".to_string()]] {
+            assert!(target_accepts_type("intunehelper", "etest(OA3)", &types), "{types:?}");
+            for t in ["etest", "e-autotest", "海格旧测试2", "海格旧测试3", "视源测试3", "", "unknown"] {
+                assert!(!target_accepts_type("intunehelper", t, &types), "intune 不应接收 {t}（types={types:?}）");
+            }
+        }
+    }
+
+    /// SHJ：auto=全部已识别判型；单一判型=只收该判型；空 target_key 不静默回落。
+    #[test]
+    fn shj_auto_and_single_type_routing() {
+        let auto = vec!["auto".to_string()];
+        for t in KNOWN_TYPES {
+            assert!(target_accepts_type("shj", t, &auto), "auto 应接收 {t}");
+        }
+        assert!(!target_accepts_type("shj", "unknown", &auto));
+        assert!(!target_accepts_type("shj", "", &auto));
+        let only_e = vec!["e-autotest".to_string()];
+        assert!(target_accepts_type("shj", "e-autotest", &only_e));
+        assert!(!target_accepts_type("shj", "etest(OA3)", &only_e));
+        assert!(!target_accepts_type("shj", "etest", &only_e));
+        // auto + 其它判型混写：仍按含 auto 处理（校验层会拦不合法配置）
+        let mixed = vec!["auto".to_string(), "e-autotest".to_string()];
+        assert!(target_accepts_type("shj", "etest(OA3)", &mixed));
+        // 未选目标（空 key）不静默回落 SHJ
+        assert!(!target_accepts_type("", "etest(OA3)", &auto));
+    }
+
+    /// 双目标路由矩阵：OA3 可两边都发；非 OA3 只发 SHJ（且 SHJ 类型允许）；不适用目标不发送。
+    #[test]
+    fn dual_target_routing_matrix() {
+        let auto = vec!["auto".to_string()];
+        let eligible = |targets: &[&str], dt: &str, types: &[String]| -> Vec<String> {
+            targets
+                .iter()
+                .filter(|t| target_accepts_type(t, dt, types))
+                .map(|t| t.to_string())
+                .collect()
+        };
+        assert_eq!(eligible(&["intunehelper", "shj"], "etest(OA3)", &auto), vec!["intunehelper", "shj"]);
+        assert_eq!(eligible(&["intunehelper", "shj"], "e-autotest", &auto), vec!["shj"]);
+        let only_e = vec!["e-autotest".to_string()];
+        // SHJ 只选 e-autotest：OA3 行仍可发视源（视源固定只接收 OA3），SHJ 不收 OA3；e-autotest 行只发 SHJ
+        assert_eq!(eligible(&["intunehelper", "shj"], "etest(OA3)", &only_e), vec!["intunehelper"]);
+        assert_eq!(eligible(&["intunehelper", "shj"], "e-autotest", &only_e), vec!["shj"]);
+        // 仅视源 + 非 OA3：没有任何目标接收
+        assert_eq!(eligible(&["intunehelper"], "e-autotest", &auto), Vec::<String>::new());
     }
 }

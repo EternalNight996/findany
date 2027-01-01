@@ -53,7 +53,7 @@ fn s(row: &Row, key: &str) -> String {
     }
 }
 
-// 统一模板：42 列固定集合，按 6 组逻辑排序（识别→设备→网络→OA3→原始→结果→测试项/解析项）。
+// 统一模板：46 列固定集合，按 6 组逻辑排序（识别→设备→网络→OA3→原始→结果→测试项/解析项）。
 // 导出时「整列全空自动隐藏」——模板统一，视图按批次自适应。
 /// 明细列的**表头 → 字段名**映射。
 /// 对外公开：从历史 `filter_result.xlsx` 重传时要靠它把 Excel 表头反查成字段名
@@ -87,6 +87,8 @@ pub fn detail_cols() -> Vec<(&'static str, &'static str)> {
         ("测试耗时ms", "duration_ms"), ("测试项明细", "apps_json"), ("OA3汇总项", "oa3_item_json"),
         // 解析项（随记录上传 details.apps 的「OA3 解析字段」用；重传时从 xlsx 读回）
         ("JSON耗时s", "json_runtime_secs"), ("OA3日志路径", "oa3_log_path"), ("OA3汇总项合成", "json_synthesized"),
+        // 全判型兼容（2026-12-19）：非 OA3 判型（etest/e-autotest/海格旧测试2/3）回传也要的字段，历史重传从 xlsx 读回
+        ("操作员", "worker_no"), ("JSON结果状态", "json_status"), ("OA3Key", "oa3_key"), ("OA3ID", "oa3_id"),
     ]
 }
 
@@ -192,6 +194,7 @@ pub fn type_templates() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)
         ("e-autotest", join(vec![ident(), device(), raw(), result_cols()])),
         ("海格旧测试3", join(vec![ident(), device(), oa3_core(), raw(), result_cols()])),
         ("海格旧测试2", join(vec![ident(), device(), raw(), result_cols()])),
+        ("视源测试3", join(vec![ident(), device(), raw(), result_cols()])),
     ]
 }
 

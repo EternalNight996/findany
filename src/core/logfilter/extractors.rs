@@ -525,14 +525,15 @@ fn mac_class(name: &str) -> Option<&'static str> {
     if name.contains("vEthernet") || name.contains("虚拟") {
         return None;
     }
-    if name.contains("Ethernet") || name.contains("以太网") {
-        return Some("lan");
-    }
     if name.contains("WLAN") || name.contains("Wi-Fi") || name.contains("无线") {
         return Some("wifilan");
     }
     if name.contains("Bluetooth") || name.contains("蓝牙") {
         return Some("bluetooth");
+    }
+    // hg-autotest 3.x 日志的网卡名是 LAN A/LAN B/LAN C / EtherCAT / Ethernet / 以太网
+    if name.contains("Ethernet") || name.contains("Ethern") || name.contains("以太网") || name.contains("LAN") || name.contains("EtherCAT") {
+        return Some("lan");
     }
     None
 }
@@ -564,11 +565,12 @@ struct Macs {
     bluetooth: Vec<String>,
 }
 
-const HEG_AT_ANCHORS: [(&str, &str); 5] = [
+const HEG_AT_ANCHORS: [(&str, &str); 6] = [
     ("@OS激活码=", "os_key"),
     ("@UUID=", "uuid"),
     ("@BIOS_SN=", "system_sn"),
     ("@BOARD_SN=", "board_sn"),
+    ("@板卡SN=", "board_sn"),
     ("@BIOS版本=", "bios_version"),
 ];
 
@@ -634,6 +636,62 @@ pub fn extract_heg3(path: &str, text: &str) -> Fields {
     for (k, v) in &vals {
         set(&mut f, k, v.last().cloned().unwrap_or_default()); // 同 Sigle::last：取最后一次
     }
+    // ---- hg-autotest 3.x（logger 格式）兼容 ----
+    // 文件名前缀 → 工位任务（IFT/CLEAN/BURN/BATTERY/...），去掉前缀后的剩余 → SN。
+    // （旧 @锚点 格式的 sn/task_tag 可能已由 base_fields 给出，非空时不覆盖。）
+    let fname = file_name(path);
+    let stem = fname.rsplit_once('.').map(|(a, _)| a).unwrap_or(&fname).to_string();
+    let up = stem.to_uppercase();
+    let mut prefix = String::new();
+    for p in ["BFT-SL", "BATTERY", "CLEAN", "BURN", "FFT", "BFT", "IFT"] {
+        if up.starts_with(&format!("{p}-")) || up.starts_with(&format!("{p}_")) {
+            prefix = p.to_string();
+            break;
+        }
+    }
+    let sn_from_name = {
+        let mut s = stem.as_str();
+        if !prefix.is_empty() {
+            let n = prefix.len();
+            if s.len() > n && (s.as_bytes()[n] == b'-' || s.as_bytes()[n] == b'_') {
+                s = &s[n + 1..];
+            }
+        }
+        s.to_string()
+    };
+    let cur_sn = f.get("sn").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    if cur_sn.is_empty() && !sn_from_name.is_empty() {
+        set(&mut f, "sn", sn_from_name);
+    }
+    if f.get("task_tag").and_then(|v| v.as_str()).unwrap_or("").trim().is_empty() && !prefix.is_empty() {
+        set(&mut f, "task_tag", prefix);
+    }
+    if f.get("project_version").and_then(|v| v.as_str()).unwrap_or("").trim().is_empty() {
+        if let Some(m) = Regex::new(r"hg-autotest-[0-9A-Za-z._\-]+").ok().and_then(|r| r.find(text)).map(|m| m.as_str().trim_end_matches('.').to_string()) {
+            set(&mut f, "project_version", m);
+        }
+    }
+    // 测试项：`扩展扩展APP: [名称] PASS/FAIL` 行（3.x 日志的 APP 汇总行）
+    if let Ok(re_app) = Regex::new(r"扩展扩展APP:\s*\[([^\]]+)\]\s*(PASS|FAIL|ERROR|SUCCESS|SKIP|WARN)") {
+        let mut apps: Vec<Value> = Vec::new();
+        for line in text.lines() {
+            if let Some(c) = re_app.captures(line) {
+                let tag = c[1].trim().to_string();
+                let st_raw = c[2].to_ascii_uppercase();
+                let state = if st_raw == "FAIL" || st_raw == "ERROR" { "Fail" } else { "Pass" };
+                if !tag.is_empty() && !apps.iter().any(|a| a.get("app_tag").and_then(|v| v.as_str()) == Some(tag.as_str())) {
+                    apps.push(serde_json::json!({"app_tag": tag, "state": state, "res_value": c[2].to_string()}));
+                }
+            }
+        }
+        if !apps.is_empty() {
+            set(&mut f, "apps_json", serde_json::to_string(&apps).unwrap_or_default());
+            let any_fail = apps.iter().any(|a| a.get("state").and_then(|v| v.as_str()) == Some("Fail"));
+            set(&mut f, "json_status", if any_fail { "Fail" } else { "Pass" });
+        } else if text.contains("] SUCCESS ") {
+            set(&mut f, "json_status", if text.contains("] ERROR ") { "Fail" } else { "Pass" });
+        }
+    }
     set(&mut f, "lan", macs.lan.join(";"));
     set(&mut f, "wifilan", macs.wifilan.join(";"));
     set(&mut f, "bluetooth", macs.bluetooth.join(";"));
@@ -685,6 +743,192 @@ pub fn extract_heg2(path: &str, text: &str) -> Fields {
     set(&mut f, "lan", macs.lan.join(";"));
     set(&mut f, "wifilan", macs.wifilan.join(";"));
     set(&mut f, "bluetooth", macs.bluetooth.join(";"));
+    f
+}
+
+/// 视源 DesktopFactoryAutoTestVer3.x（`视源测试3`）：
+/// - 开头 `...DesktopFactoryAutoTestVer3.0.7>` 的命令行输出：`System SN:`、wmic BIOS、getmac 网卡、System UUID；
+/// - 正文 `TestProject:<名称> TestUpperValue:<上> TestLowerValue:<下> results:<结果>` 每项 → 一条测试项；
+/// - 尾部多行 JSON：最终汇总行 `{"Barcode","CauseNo","WorkCenter","WksNo","WorkerNo","AutoTestVersion","TestStartDate","TestEndDate","NgCount",...}`
+///   取 SN / 项目版本 / 操作员 / 工位任务(WksNo) / 耗时；没有批次字段（mo_lot_no 留空，由「批次号兜底」或日志补齐）。
+/// 说明：老的 `DesktopFactoryAutoTestVer5.8.0` PCBTest（cmd-windows 抓取、文件名 *_PCBTest.log）不在此类型内（保持未知→跳过）。
+pub fn extract_factory_v3(path: &str, text: &str) -> Fields {
+    let mut f = base_fields(path, text);
+    set(&mut f, "has_oa3", "False");
+    let mut sn = String::new();
+    let mut uuid = String::new();
+    let mut bios = String::new();
+    let mut lan: Vec<String> = Vec::new();
+    let mut wifilan: Vec<String> = Vec::new();
+    let mut bluetooth: Vec<String> = Vec::new();
+    let mut apps: Vec<Value> = Vec::new();
+    let mut any_fail = false;
+    let mut meta: Option<Value> = None;
+
+    let re_tp = Regex::new(r"^\d{4}/\d{1,2}/\d{1,2} \d{1,2}:\d{2}:\d{2} TestProject:(.*?) TestUpperValue:(.*?) TestLowerValue:(.*?) results:(.*)$").ok();
+    let re_mac = Regex::new(r"(?i)([0-9a-f]{2}-){5}[0-9a-f]{2}").ok();
+    let re_uuid = Regex::new(r#"System UUID\s+\S+\s+(?:Done|W|R)\s+"([0-9A-Fa-f]{32}h?)""#).ok();
+    let lines: Vec<&str> = text.lines().collect();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("System SN:") {
+            if sn.is_empty() {
+                sn = rest.trim().to_string();
+            }
+        }
+        if bios.is_empty() && line.contains("SMBIOSBIOSVersion") {
+            // wmic bios 表头：Description ... SMBIOSBIOSVersion\n\n<数据行>
+            for j in (i + 1)..(i + 5).min(lines.len()) {
+                let s = lines[j].trim();
+                if s.is_empty() || s.contains("SMBIOSBIOSVersion") {
+                    continue;
+                }
+                if let Some(first) = s.split_whitespace().next() {
+                    if !first.is_empty() {
+                        bios = first.to_string();
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(c) = re_uuid.as_ref().and_then(|re| re.captures(line)) {
+            uuid = c[1].to_string();
+        }
+        // getmac /NH /V 段：直到遇到下一个命令提示符/空行后的 getmac /NH&exit 或非网卡行
+        if line.contains("getmac /NH /V") && re_mac.is_some() {
+            let re = re_mac.as_ref().unwrap();
+            for j in (i + 1)..lines.len() {
+                let lj = lines[j];
+                if lj.contains("getmac /NH") || lj.contains(">getmac") || lj.contains(">exit") && !lj.contains("-") {
+                    break;
+                }
+                if let Some(m) = re.find(lj) {
+                    let mac = m.as_str().to_string();
+                    let cls = if lj.contains("Wi-Fi") || lj.contains("WLAN") || lj.contains("无线") {
+                        &mut wifilan
+                    } else if lj.contains("Bluetooth") || lj.contains("蓝牙") {
+                        &mut bluetooth
+                    } else if lj.contains("Ethern") || lj.contains("以太网") || lj.contains("\\Device") {
+                        &mut lan
+                    } else {
+                        continue;
+                    };
+                    if !cls.contains(&mac) {
+                        cls.push(mac);
+                    }
+                }
+            }
+        }
+        if let Some(c) = re_tp.as_ref().and_then(|re| re.captures(line)) {
+            let tag = c[1].trim().to_string();
+            let res_val = c[4].trim().to_string();
+            let up = res_val.to_ascii_uppercase();
+            let state = if up.contains("FAIL") || up.contains("ERROR") || up == "NG" || up.starts_with("NG") { "Fail" } else { "Pass" };
+            if !tag.is_empty() && !apps.iter().any(|a| a.get("app_tag").and_then(|v| v.as_str()) == Some(tag.as_str())) {
+                if state == "Fail" {
+                    any_fail = true;
+                }
+                apps.push(serde_json::json!({
+                    "app_tag": tag,
+                    "state": state,
+                    "res_value": res_val,
+                }));
+            }
+        }
+        if trimmed.starts_with('{') && trimmed.contains("\"AutoTestVersion\"") {
+            if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                meta = Some(v);
+            }
+        }
+        i += 1;
+    }
+    // 尾部汇总 JSON：SN/版本/操作员/工位任务/耗时
+    let mut dur_ms: i64 = 0;
+    if let Some(m) = meta.as_ref() {
+        let g = |k: &str| m.get(k).map(value_to_string).unwrap_or_default();
+        let barcode = {
+            let v = g("Barcode");
+            if v.is_empty() { g("BarCode") } else { v }
+        };
+        if !barcode.is_empty() {
+            sn = barcode;
+        }
+        let ver = g("AutoTestVersion");
+        if !ver.is_empty() {
+            set(&mut f, "project_version", ver);
+        }
+        let worker = g("WorkerNo");
+        if !worker.is_empty() {
+            set(&mut f, "worker_no", worker);
+        }
+        let wks = g("WksNo");
+        if !wks.is_empty() {
+            set(&mut f, "task_tag", wks);
+        }
+        let lot = {
+            let v = g("MoLotNo");
+            if v.is_empty() { g("mo_lot_no") } else { v }
+        };
+        if !lot.is_empty() && lot.to_ascii_lowercase() != "null" {
+            set(&mut f, "mo_lot_no", lot);
+        }
+        let (st, en) = (g("TestStartDate"), g("TestEndDate"));
+        if let (Ok(a), Ok(b)) = (
+            chrono::NaiveDateTime::parse_from_str(&st, "%Y/%m/%d %H:%M:%S"),
+            chrono::NaiveDateTime::parse_from_str(&en, "%Y/%m/%d %H:%M:%S"),
+        ) {
+            let ms = (b - a).num_milliseconds();
+            if ms > 0 {
+                dur_ms = ms;
+            }
+        }
+    }
+    if sn.is_empty() {
+        // 文件名：OP73I2GSF-2HG...-日期-时间 / CIS-XSKLHG...-日期-时间 / MT61I24SF-2HG...-FlashSN|FunctionTest
+        // 从尾部去掉日期(8位)/时间(6位)段与 FlashSN/FunctionTest 等后缀，剩下的 model-SN 即 SN。
+        let stem = file_name(path).rsplit_once('.').map(|(a, _)| a).unwrap_or("").to_string();
+        let mut parts: Vec<&str> = stem.split('-').collect();
+        while parts.len() > 1 {
+            let last = parts[parts.len() - 1];
+            let is_dt = last.len() >= 6 && last.chars().all(|c| c.is_ascii_digit());
+            let is_suffix = matches!(last, "FlashSN" | "FunctionTest" | "SerialLog" | "TestLog")
+                || last.eq_ignore_ascii_case("flashsn")
+                || last.eq_ignore_ascii_case("functiontest");
+            if is_dt || is_suffix {
+                parts.pop();
+            } else {
+                break;
+            }
+        }
+        sn = parts.join("-");
+    }
+    if !sn.is_empty() {
+        set(&mut f, "sn", sn);
+    }
+    if !uuid.is_empty() {
+        set(&mut f, "uuid", uuid);
+    }
+    if !bios.is_empty() {
+        set(&mut f, "bios_version", bios);
+    }
+    if !lan.is_empty() {
+        set(&mut f, "lan", lan.join(";"));
+    }
+    if !wifilan.is_empty() {
+        set(&mut f, "wifilan", wifilan.join(";"));
+    }
+    if !bluetooth.is_empty() {
+        set(&mut f, "bluetooth", bluetooth.join(";"));
+    }
+    if !apps.is_empty() {
+        set(&mut f, "apps_json", serde_json::to_string(&apps).unwrap_or_default());
+        set(&mut f, "json_status", if any_fail { "Fail" } else { "Pass" });
+    }
+    if dur_ms > 0 {
+        set(&mut f, "duration_ms", dur_ms.to_string());
+    }
     f
 }
 
@@ -772,6 +1016,7 @@ pub fn extract(path: &str, text: &str, log_type: Option<LogType>) -> Fields {
         LogType::Etest | LogType::Eautotest => extract_generic(path, text),
         LogType::HegAutotest2 => extract_heg2(path, text),
         LogType::HegAutotest3 => extract_heg3(path, text),
+        LogType::FactoryAutoTestVer3 => extract_factory_v3(path, text),
         _ => extract_unknown(path, text),
     };
     set(&mut f, "detected_type", t.as_str());
@@ -960,5 +1205,63 @@ mod tests {
         assert_eq!(sval(&f, "hash_consistent"), "True");
         assert_eq!(sval(&f, "hash_occurrences"), "50");
         assert!(dt.as_millis() < 300, "extract_etest_oa3 太慢: {}ms（应 < 300ms）", dt.as_millis());
+    }
+
+    /// 视源 DesktopFactoryAutoTestVer3.x：TestProject 行 + 尾部 AutoTestVersion JSON；老 Ver5.8 PCBTest 仍未知（跳过）。
+    #[test]
+    fn detect_and_extract_factory_autotest_v3() {
+        let text = "\
+D:\\test\\DesktopFactoryAutoTestVer3.0.7>System SN: TEST-SN-0001
+Description               Manufacturer  ReleaseDate                SMBIOSBIOSVersion
+OPS62A-SHA 2-V0.13-I      MAINBRD       202206090000               OPS62A-SHA 2-V0.13-I
+D:\\test\\DesktopFactoryAutoTestVer3.0.7>getmac /NH /V&exit
+以太网          Realtek PCIe Gb 1C-2F-A2-23-01-D2   \\Device\\Tcpip_{X}
+WLAN 2          Intel(R) Wi-Fi  F4-6D-3F-A7-2F-2E   disconnected
+蓝牙网络连接 2  Bluetooth Device F4-6D-3F-A7-2F-32  disconnected
+2026/7/31 20:03:25 TestProject:USB3.0接口测试 TestUpperValue:PASS TestLowerValue:PASS results:PASS
+2026/7/31 20:03:29 TestProject:同步时间 TestUpperValue:successfully TestLowerValue:successfully results:successfully
+{\"Barcode\":\"TEST-SN-0001\",\"CauseNo\":\"HG\",\"WorkCenter\":\"PC01\",\"WksNo\":\"ZS240\",\"TestFrameidNo\":\"MOD02\",\"TestTime\":\"2026/7/31 20:05:57\",\"WorkerNo\":\"PC-WORK\",\"KeyInfo\":\"12311\",\"AutoTestVersion\":\"1.0.0.0\",\"TestStartDate\":\"2026/7/31 20:03:25\",\"TestEndDate\":\"2026/7/31 20:05:57\",\"TestItem\":\"\",\"NgCount\":\"1\"}
+";
+        assert_eq!(detect_log_type("TEST-SN-0001-20260731-080606.log", text), LogType::FactoryAutoTestVer3);
+        let f = extract("TEST-SN-0001-20260731-080606.log", text, None);
+        assert_eq!(sval(&f, "detected_type"), "视源测试3");
+        assert_eq!(sval(&f, "sn"), "TEST-SN-0001");
+        assert_eq!(sval(&f, "task_tag"), "ZS240");
+        assert_eq!(sval(&f, "project_version"), "1.0.0.0");
+        assert_eq!(sval(&f, "worker_no"), "PC-WORK");
+        assert_eq!(sval(&f, "json_status"), "Pass");
+        assert!(sval(&f, "bios_version").starts_with("OPS62A-SHA"), "{}", sval(&f, "bios_version"));
+        assert!(sval(&f, "lan").contains("1C-2F-A2-23-01-D2"));
+        assert!(sval(&f, "wifilan").contains("F4-6D-3F-A7-2F-2E"));
+        assert!(sval(&f, "bluetooth").contains("F4-6D-3F-A7-2F-32"));
+        assert!(sval(&f, "apps_json").contains("USB3.0接口测试"));
+        assert_eq!(sval(&f, "duration_ms"), "152000");
+        // 老 DesktopFactoryAutoTestVer5.8.0 的 *_PCBTest.log（假数据）不能被误判为视源测试3
+        let old = "Microsoft Windows\\nD:\\Desktop\\BFT\\DesktopFactoryAutoTestVer5.8.0>wmic bios get SMBIOSBIOSVersion&exit\\n2022/9/15 19:59:43 TestProject:MAC TestUpperValue:18-84 results:18-84\\n";
+        assert_eq!(detect_log_type("B22086530-0A00005-20220915-075948_PCBTest.log", old), LogType::Unknown);
+    }
+
+    /// 海格旧测试3 hg-autotest 3.0.9 logger 格式：文件名取 SN/工位任务，@锚点取 UUID/BIOS/MAC，扩展扩展APP 行取测试项。
+    #[test]
+    fn extract_heg3_logger_format() {
+        let text = "\
+2026-07-31_19:58:51 0:00:00.687338 [IFT] INFO 版本当前程序版本： hg-autotest-3.0.9
+2026-07-31_19:58:52 0:00:01.661224 [IFT] SUCCESS 扩展扩展APP: [初始化所有网卡DHCP] PASS
+2026-07-31_20:00:22 0:01:31.758240 [IFT] SUCCESS @UUID=800E0421D68CF111A38FF8E067AB3B00h
+2026-07-31_20:00:22 0:01:31.836346 [IFT] SUCCESS @BIOS版本=ISKLDW01I-C001-K5E-00P03
+2026-07-31_20:00:22 0:01:31.836346 [IFT] SUCCESS @BIOS_SN=CIS-XSKL-001
+2026-07-31_20:00:28 0:01:38.272327 [IFT] SUCCESS @网络MAC=[{\"interface\": \"LAN C\", \"ipv4\": [\"10.10.10.57\"], \"mac\": \"54-01-4A-6B-7E-5A\", \"family\": 23}]
+";
+        assert_eq!(detect_log_type("IFT-CIS-XSKL-001.log", text), LogType::HegAutotest3);
+        let f = extract("IFT-CIS-XSKL-001.log", text, None);
+        assert_eq!(sval(&f, "detected_type"), "海格旧测试3");
+        assert_eq!(sval(&f, "sn"), "CIS-XSKL-001");
+        assert_eq!(sval(&f, "task_tag"), "IFT");
+        assert_eq!(sval(&f, "project_version"), "hg-autotest-3.0.9");
+        assert_eq!(sval(&f, "json_status"), "Pass");
+        assert!(sval(&f, "apps_json").contains("初始化所有网卡DHCP"));
+        assert_eq!(sval(&f, "uuid"), "800E0421D68CF111A38FF8E067AB3B00h");
+        assert_eq!(sval(&f, "system_sn"), "CIS-XSKL-001");
+        assert!(sval(&f, "lan").contains("54-01-4A-6B-7E-5A"));
     }
 }

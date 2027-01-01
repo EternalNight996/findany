@@ -1,4 +1,4 @@
-//! 历史结果重传：把 `filter_result.xlsx` 读回来，**只重传上次失败/未回传的台**，
+//! 历史结果重传：把 `filter_result.xlsx` 读回来，**只重传上次失败/未回传/dry-run 的台**（已过站、已存在记录等成功行跳过），
 //! 结果写回原文件（写前自动备份）。
 //!
 //! 为什么需要：现场常见「回传失败（网络/CLI 异常）」或「先 dry-run 演练、之后要正式回传」，
@@ -30,7 +30,6 @@ pub fn spawn_retry(
     dry_run: bool,
     tx: SyncSender<FilterEvent>,
 ) -> Arc<FilterHandle> {
-    let profile = profiles.first().cloned().unwrap_or_default();
     let handle = Arc::new(FilterHandle::default());
     let h = handle.clone();
     std::thread::spawn(move || {
@@ -118,35 +117,43 @@ pub fn spawn_retry(
             let mut err = String::new();
             match read_history(f) {
                 Ok(sheet) => {
-                    // 先按「状态 ∈ 空/失败/dry-run」挑，再按「字段齐不齐」分两组：
-                    // 缺 OA3 必需字段的行（非 OA3 判型，如 e-autotest）**不算待重传** ——
-                    // 它们传也传不了，直接记「跳过(缺字段)」并写回，免得显示成待重传再报失败。
-                    let (ready, skipped_rows) = retry_targets(&profile, &sheet);
+                    // 逐行按目标判断（与 engine 同一规则）：SHJ 接收全部已识别判型；视源只接收 etest(OA3)；
+                    // 字段要求按判型（OA3 四字段 / 其它只需 SN）。只重传失败/未回传/dry-run 的行；已存在记录等成功行跳过。
+                    let (ready, skipped_rows) = retry_plan(&profiles, &sheet);
+                    let ready_map: std::collections::HashMap<u32, Vec<usize>> = ready.iter().cloned().collect();
                     row.insert("rows_total".into(), Value::Number(sheet.rows.len().into()));
                     row.insert("retry_targets".into(), Value::Number(ready.len().into()));
-                    if ready.is_empty() && skipped_rows.is_empty() {
-                        state = "无需重传".to_string();
+                    // 2026-12-30：上次已上传（含“已存在记录”）的行不算“跳过待回传”，单独剔除，避免误报「不满足回传条件」
+                    let uploaded_skipped = skipped_rows.iter().filter(|(_, w)| w.contains("上次已上传")).count();
+                    let pending_skipped: Vec<(u32, String)> = skipped_rows
+                        .iter()
+                        .filter(|(_, w)| !w.contains("上次已上传"))
+                        .cloned()
+                        .collect();
+                    if ready.is_empty() && pending_skipped.is_empty() {
+                        state = if uploaded_skipped > 0 { "无需重传（上次已上传）".to_string() } else { "无需重传".to_string() };
+                        if uploaded_skipped > 0 { row.insert("skipped".into(), Value::Number(uploaded_skipped.into())); }
                     } else if ready.is_empty() {
-                        // 一个可传的都没有（非 OA3 / 缺字段）：**不写回原文件**，只在界面/日志里说清
-                        state = format!("跳过 {} 台（不满足 OA3 回传条件，未写回）", skipped_rows.len());
-                        row.insert("skipped".into(), Value::Number(skipped_rows.len().into()));
+                        // 一个可传的都没有（不适用 / 缺字段 / 无判型）：**不写回原文件**，只在界面/日志里说清
+                        state = format!("跳过 {} 台（不满足回传条件，未写回）", pending_skipped.len());
+                        row.insert("skipped".into(), Value::Number(pending_skipped.len().into()));
                         if err.is_empty() {
                             let uniq: std::collections::BTreeSet<&str> =
-                                skipped_rows.iter().map(|(_, w)| w.as_str()).collect();
-                            err = format!("跳过 {} 台：{}", skipped_rows.len(), uniq.into_iter().collect::<Vec<_>>().join("；"));
+                                pending_skipped.iter().map(|(_, w)| w.as_str()).collect();
+                            err = format!("跳过 {} 台：{}", pending_skipped.len(), uniq.into_iter().collect::<Vec<_>>().join("；"));
                         }
                     } else {
                         // 只写回**真正回传过**的行（跳过的一律不动原文件）
                         let mut updates: Vec<(u32, Map<String, Value>)> = Vec::new();
                         let (mut ok, mut fail, mut conflict, mut dry) = (0usize, 0usize, 0usize, 0usize);
-                        for r in sheet.rows.iter().filter(|r| ready.contains(&r.excel_row)) {
+                        for r in sheet.rows.iter() {
+                            let Some(eligible) = ready_map.get(&r.excel_row) else { continue };
                             // 多选目标：同一台依次发给每个目标；任一失败即整体失败
                             let mut statuses: Vec<String> = Vec::new();
                             let mut merged: Option<Map<String, Value>> = None;
                             let mut errs: Vec<String> = Vec::new();
-                            let targets_n = profiles.len().max(1);
-                            let _ = targets_n;
-                            for p in &profiles {
+                            for &pi in eligible {
+                                let p = &profiles[pi];
                                 let f = retry_one(p, r, dry_run, &|_, _| {});
                                 let st = f.get("_status").and_then(|v| v.as_str()).unwrap_or("").to_string();
                                 if st != ST_OK && st != ST_DRY_RUN && st != ST_CONFLICT && st != ST_EXISTS && st != ST_SKIP {
@@ -206,7 +213,7 @@ pub fn spawn_retry(
                             }
                             updates.push((r.excel_row, fields));
                         }
-                        let skip = skipped_rows.len();
+                        let skip = pending_skipped.len();
                         row.insert("ok".into(), Value::Number(ok.into()));
                         row.insert("conflict".into(), Value::Number(conflict.into()));
                         row.insert("fail".into(), Value::Number(fail.into()));
@@ -218,11 +225,11 @@ pub fn spawn_retry(
                         summary.upload_dry += dry;
                         match write_back(f, &updates) {
                             Ok((_bak, cells)) => {
-                                state = if skipped_rows.is_empty() {
+                                state = if pending_skipped.is_empty() {
                                     format!("完成（写回 {cells} 格）")
                                 } else {
                                     // 跳过的行没写回，这里只说清「传了几台、跳过几台」
-                                    format!("完成（写回 {cells} 格，另有 {} 台跳过未写回）", skipped_rows.len())
+                                    format!("完成（写回 {cells} 格，另有 {} 台跳过未写回）", pending_skipped.len())
                                 }
                             }
                             Err(e) => {
@@ -231,10 +238,10 @@ pub fn spawn_retry(
                             }
                         }
                         // 跳过的原因也要在界面上看得到（行级原因写在 xlsx 行里，这里给文件级一眼能读的）
-                        if !skipped_rows.is_empty() && err.is_empty() {
+                        if !pending_skipped.is_empty() && err.is_empty() {
                             let uniq: std::collections::BTreeSet<&str> =
-                                skipped_rows.iter().map(|(_, w)| w.as_str()).collect();
-                            err = format!("跳过 {} 台：{}", skipped_rows.len(), uniq.into_iter().collect::<Vec<_>>().join("；"));
+                                pending_skipped.iter().map(|(_, w)| w.as_str()).collect();
+                            err = format!("跳过 {} 台：{}", pending_skipped.len(), uniq.into_iter().collect::<Vec<_>>().join("；"));
                         }
                     }
                 }
@@ -328,34 +335,86 @@ pub fn prev_state(row: &HistRow) -> String {
     row.fields.get("upload_state").and_then(|v| v.as_str()).unwrap_or("").trim().to_string()
 }
 
-/// 需要**重新回传**的行：**只看「OA3 必需字段是否齐全」，不看上次回传状态、也不看判型名**。
+/// 2026-12-30：上次上传状态是否为「已成功」—— 已过站 / 已存在记录（含幂等重放、重复过站黄色放行）/ 成功。
+/// 历史结果重传只继续上传失败 / 未回传 / dry-run 的行；这些成功（含已存在记录）行跳过，避免重复回传。
+pub fn state_already_uploaded(state: &str) -> bool {
+    let s = state.trim();
+    if s.is_empty() { return false; }
+    let low = s.to_lowercase();
+    matches!(low.as_str(), "ok" | "accepted" | "duplicate_accepted" | "success" | "成功" | "已过站" | "已存在记录")
+        || s.contains("已过站")
+        || s.contains("已存在记录")
+        || low.starts_with("成功")
+}
+
+/// 历史结果重传的逐行/逐目标计划（与 engine 共用 `target_accepts_type` 单一事实源）：
+/// - 2026-12-30：**只重传上次失败 / 未回传 / dry-run 的行**；已过站、已存在记录（幂等重放/重复过站黄色放行）等成功行跳过；
+/// - 按目标独立判断：SHJ（types 固定 auto）= 5 个已识别判型；视源客户服务器 = 只接收 etest(OA3)；
+///   任一目标都不接收 → 跳过（`不适用：…`），不计失败；
+/// - 字段是否齐全按判型判断（`missing_fields`：OA3 四字段；其它类型只要求 SN）。
 ///
-/// 判型只是提示：`e-autotest` 的产物同样可能带齐 SN / ProductKeyID / HardwareHash / Baseboard
-/// （实测就该传）。判型写着 `etest(OA3)` 但字段空的行，反而传不了 —— 所以门槛是**字段**，不是判型。
-/// 字段齐全 → 重新回传（服务端对重复上报返回 duplicate_accepted）；缺字段 → 跳过并写清缺哪些。
-///
-/// 返回 `(要重传的行号, [(跳过的行号, 原因)])`
-pub fn retry_targets(profile: &UploadProfile, sheet: &HistSheet) -> (Vec<u32>, Vec<(u32, String)>) {
+/// 返回 `(ready: [(行号, 适用目标下标…)], skipped: [(行号, 原因)])`，下标对应 `profiles`。
+pub fn retry_plan(
+    profiles: &[UploadProfile],
+    sheet: &HistSheet,
+) -> (Vec<(u32, Vec<usize>)>, Vec<(u32, String)>) {
+    use super::uploader::{target_accepts_type, INTUNE_ACCEPTED_TYPE, KNOWN_TYPES};
+    let auto_types = vec!["auto".to_string()];
     let mut ready = Vec::new();
     let mut skipped = Vec::new();
     for r in sheet.rows.iter() {
-        let payload = super::uploader::build_payload(&row_fields(r), &profile.field_map);
-        let miss = super::uploader::missing_fields(&payload);
-        if miss.is_empty() {
-            ready.push(r.excel_row);
-        } else {
-            let dt = r.fields.get("detected_type").and_then(|v| v.as_str()).unwrap_or("").trim();
-            skipped.push((
-                r.excel_row,
-                if dt.is_empty() {
-                    format!("缺字段：{}", miss.join(","))
-                } else {
-                    format!("缺字段：{}（判型 {}）", miss.join(","), dt)
-                },
-            ));
+        // 2026-12-30：上次已成功（已过站 / 已存在记录）→ 跳过；只有失败 / 未回传 / dry-run 的行继续上传。
+        let prev = prev_state(r);
+        if state_already_uploaded(&prev) {
+            skipped.push((r.excel_row, format!("上次已上传（{prev}），无需重传")));
+            continue;
         }
+        let dt = r.fields.get("detected_type").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        if dt.is_empty() {
+            skipped.push((r.excel_row, "跳过：无判型（无法判断回传目标）".to_string()));
+            continue;
+        }
+        if !KNOWN_TYPES.contains(&dt.as_str()) {
+            skipped.push((r.excel_row, format!("跳过：不支持的判型 {}（支持：{}）", dt, KNOWN_TYPES.join(" / "))));
+            continue;
+        }
+        let eligible: Vec<usize> = profiles
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| target_accepts_type(&p.target_key, &dt, &auto_types))
+            .map(|(i, _)| i)
+            .collect();
+        if eligible.is_empty() {
+            let reasons: Vec<String> = profiles
+                .iter()
+                .map(|p| {
+                    if p.target_key == "intunehelper" {
+                        format!("视源客户服务器只接收 {}", INTUNE_ACCEPTED_TYPE)
+                    } else {
+                        format!("{} 不接收 {}", if p.target_label.is_empty() { "回传目标" } else { &p.target_label }, dt)
+                    }
+                })
+                .collect();
+            let why = if reasons.is_empty() { "未选择回传目标".to_string() } else { reasons.join("；") };
+            skipped.push((r.excel_row, format!("不适用：{why}")));
+            continue;
+        }
+        // 字段要求按判型（与目标无关）；用第一个适用目标的字段映射组包检查
+        let payload = super::uploader::build_payload(&row_fields(r), &profiles[eligible[0]].field_map);
+        let miss = super::uploader::missing_fields(&payload);
+        if !miss.is_empty() {
+            skipped.push((r.excel_row, format!("缺字段：{}（判型 {}）", miss.join(","), dt)));
+            continue;
+        }
+        ready.push((r.excel_row, eligible));
     }
     (ready, skipped)
+}
+
+/// 兼容旧调用：单目标（或只看是否至少有一个适用目标时）返回 `(行号, 跳过原因)`。
+pub fn retry_targets(profile: &UploadProfile, sheet: &HistSheet) -> (Vec<u32>, Vec<(u32, String)>) {
+    let (ready, skipped) = retry_plan(std::slice::from_ref(profile), sheet);
+    (ready.into_iter().map(|(r, _)| r).collect(), skipped)
 }
 
 /// 坏文件清单（`<out_dir>/_bad_files.txt`）：读不动/写不动的文件，一行一个
@@ -597,6 +656,7 @@ pub fn read_history(path: &str) -> anyhow::Result<HistSheet> {
             continue; // 空行跳过（Excel 常见的尾部空行）
         }
         // 定位原始 .log：供重传时 --log-dir 使用（找不到则明细里 log_status=missing，不阻断记录上报）
+        let mut found_log: Option<std::path::PathBuf> = None;
         if let Some(lf) = fields.get("log_file").and_then(|v| v.as_str()).map(|s| s.trim().to_string()) {
             if !lf.is_empty() {
                 let rel = fields.get("rel_path").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
@@ -616,13 +676,45 @@ pub fn read_history(path: &str) -> anyhow::Result<HistSheet> {
                     if !rel.is_empty() {
                         cands.push(parent.join(&rel));
                     }
-                }
-                if let Some(found) = cands.into_iter().find(|p| p.is_file()) {
-                    if let Some(par) = found.parent() {
+                  }
+                  if let Some(found) = cands.into_iter().find(|p| p.is_file()) {
+                      found_log = Some(found.clone());
+                      if let Some(par) = found.parent() {
                         fields.insert("log_dir".into(), Value::String(par.to_string_lossy().to_string()));
                     }
                     if let Some(name) = found.file_name() {
                         fields.insert("log_file".into(), Value::String(name.to_string_lossy().to_string()));
+                    }
+                }
+              }
+          }
+        // 兼容旧产物（历史 xlsx 只记录了 OA3 那部分列）：非 OA3 行在旧表里没有 apps_json / json_status / oa3_key 等
+        // 通用字段；若原始 .log 还在（摘要「扫描目录」+ rel_path 找到），就地按当前提取器补全空字段——
+        // 不覆盖表里已有非空值，只补缺；找不到日志/读不了则保持原样照常回传。
+        // 新产物（明细已带 apps_json/测试项明细）不触发，不增加文件读取。
+        let dt_row = fields.get("detected_type").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        let apps_missing = fields
+            .get("apps_json")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true);
+        if apps_missing && !dt_row.is_empty() && dt_row != "etest(OA3)" {
+            if let Some(fp) = found_log.as_ref() {
+                let fps = fp.to_string_lossy().to_string();
+                if let Ok(text) = super::extractors::read_text(&fps, 20.0, "auto") {
+                    let ex = super::extractors::extract(&fps, &text, None);
+                    for (k, v) in ex {
+                        let vs = match v.as_str() {
+                            Some(s) if !s.trim().is_empty() => s.to_string(),
+                            _ => continue,
+                        };
+                        let empty = fields
+                            .get(&k)
+                            .map(|old| old.as_str().map(|s| s.trim().is_empty()).unwrap_or(false))
+                            .unwrap_or(true);
+                        if empty {
+                            fields.insert(k, Value::String(vs));
+                        }
                     }
                 }
             }
@@ -799,9 +891,10 @@ mod tests {
         let _ = std::fs::remove_file(&p);
     }
 
-    /// 口径：只看 OA3 必需字段是否齐全 —— 不看上次状态，也不看判型名
+    /// 2026-12-30 口径：历史结果重传只继续上传上次失败/未回传/dry-run 的行；
+    /// 已过站、已存在记录（含幂等重放/重复过站黄色放行）等成功行不再重传；字段不全/目标不接收照旧跳过。
     #[test]
-    fn retry_targets_by_fields_only() {
+    fn retry_targets_failed_only_and_exists_is_done() {
         let row_of = |excel_row: u32, dt: &str, state: &str, full: bool| {
             let mut f = Map::new();
             f.insert("detected_type".into(), Value::String(dt.into()));
@@ -818,16 +911,33 @@ mod tests {
             sheet_name: "明细".into(),
             header_col: HashMap::new(),
             rows: vec![
-                row_of(2, "etest(OA3)", "成功", true),   // 上次成功 → 仍要重传
-                row_of(3, "etest(OA3)", "冲突(人工)", true),
-                row_of(4, "e-autotest", "", true),       // **判型是 e-autotest，但字段齐 → 也要传**
-                row_of(5, "etest(OA3)", "", false),      // 缺 hardware_hash → 跳过
+                row_of(2, "etest(OA3)", "已过站", true),     // 上次成功 → 跳过
+                row_of(3, "etest(OA3)", "已存在记录", true), // 幂等重放/重复过站判成功 → 跳过
+                row_of(4, "etest(OA3)", "过站失败", true),   // 失败 → 继续上传
+                row_of(5, "e-autotest", "", true),           // 未回传 → 继续（SHJ 接收；视源不接收）
+                row_of(6, "etest(OA3)", "", false),          // 缺 hardware_hash → 跳过
             ],
         };
-        let (ready, skipped) = retry_targets(&UploadProfile::default(), &sheet);
-        assert_eq!(ready, vec![2, 3, 4], "字段齐就传：不看旧状态、不看判型");
-        assert_eq!(skipped.len(), 1, "缺字段的那行才跳过");
-        assert_eq!(skipped[0].0, 5);
-        assert!(skipped[0].1.contains("缺字段"), "{skipped:?}");
+        assert!(state_already_uploaded("已存在记录"), "已存在记录算已上传");
+        assert!(state_already_uploaded("已过站"));
+        assert!(!state_already_uploaded("过站失败"));
+        assert!(!state_already_uploaded(""));
+        let shj = UploadProfile { target_key: "shj".into(), target_label: "SHJ服务器".into(), ..Default::default() };
+        let (ready, skipped) = retry_targets(&shj, &sheet);
+        assert_eq!(ready, vec![4, 5], "只重传失败/未回传行；已过站/已存在记录跳过");
+        assert_eq!(skipped.len(), 3, "已上传 2 行 + 缺字段 1 行");
+        assert!(skipped.iter().any(|(r, w)| *r == 2 && w.contains("上次已上传")), "{skipped:?}");
+        assert!(skipped.iter().any(|(r, w)| *r == 3 && w.contains("上次已上传")), "{skipped:?}");
+        assert!(skipped.iter().any(|(r, w)| *r == 6 && w.contains("缺字段")), "{skipped:?}");
+        // 历史回传的多目标逐行路由（视源只 OA3；SHJ auto 全判型；空目标不适用）
+        let intune = UploadProfile { target_key: "intunehelper".into(), target_label: "视源客户服务器".into(), ..Default::default() };
+        let (ready2, skipped2) = retry_targets(&intune, &sheet);
+        assert_eq!(ready2, vec![4], "仅视源：只有 OA3 且待上传的行可传");
+        assert!(skipped2.iter().any(|(r, w)| *r == 5 && w.contains("视源客户服务器只接收 etest(OA3)")), "{skipped2:?}");
+        let (plan, _) = retry_plan(&[intune.clone(), shj.clone()], &sheet);
+        assert_eq!(plan, vec![(4, vec![0, 1]), (5, vec![1])], "双目标：OA3 两目标都发；e-autotest 只发 SHJ");
+        let (ready_none, skipped_none) = retry_targets(&UploadProfile::default(), &sheet);
+        assert!(ready_none.is_empty(), "空 target_key 不静默回落");
+        assert!(skipped_none.iter().any(|(r, w)| *r == 4 && w.contains("不接收 etest(OA3)")), "{skipped_none:?}");
     }
 }

@@ -1,0 +1,4 @@
+VC++ runtime DLLs bundled at program root (next to findany.exe)
+Source: F:\Desktop\shj-client-v1.0.0-rc.4-20261229-1141\features\plugins\eternal\
+VCRUNTIME140.dll  sha256 eb1ee979bf02324712346e5bdbfc59c785388bc50d18cc2688aae4b0734915a0
+vcruntime140_1.dll sha256 a14b4a42a2c6df04d6d53a8340816023d953406f7f3d94996c7cab30c414ff63

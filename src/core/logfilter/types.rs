@@ -9,6 +9,8 @@ pub enum LogType {
     Eautotest,
     HegAutotest2,
     HegAutotest3,
+    /// 视源 DesktopFactoryAutoTestVer3.x（旧 FactoryAutoTest 平台，TestProject 行 + AutoTestVersion JSON）
+    FactoryAutoTestVer3,
     Unknown,
 }
 
@@ -22,6 +24,7 @@ impl LogType {
             LogType::Eautotest => "e-autotest",
             LogType::HegAutotest2 => "海格旧测试2",
             LogType::HegAutotest3 => "海格旧测试3",
+            LogType::FactoryAutoTestVer3 => "视源测试3",
             LogType::Unknown => "未知",
         }
     }
@@ -34,6 +37,7 @@ impl LogType {
             "e-autotest" => LogType::Eautotest,
             "海格旧测试2" => LogType::HegAutotest2,
             "海格旧测试3" => LogType::HegAutotest3,
+            "视源测试3" => LogType::FactoryAutoTestVer3,
             "未知" => LogType::Unknown,
             _ => return None,
         })
@@ -44,6 +48,8 @@ pub const ANCHOR_OA3_START: &str = "OA3 inject Start";
 pub const ANCHOR_HASH: &str = "<HardwareHash>";
 pub const ANCHOR_TAIL_JSON: &str = "R<{";
 pub const ANCHOR_AUTOTEST_LINE: &str = ": e-autotest";
+/// 视源 FactoryAutoTestVer3.x 旧平台：命令行提示符/日志里带 `DesktopFactoryAutoTestVer3.`（区别于老的 Ver5.8.0 PCBTest）
+pub const ANCHOR_FACTORY_V3: &str = "DesktopFactoryAutoTestVer3.";
 /// heg-admin-log 同款前缀表（heg2 先于 heg3：IFT-START 须先于 IFT 匹配）
 pub const HEG2_PREFIXES: [&str; 2] = ["IFT-START", "SN"];
 pub const HEG3_PREFIXES: [&str; 7] = ["IFT", "CLEAN", "BURN", "FFT", "BATTERY", "BFT-SL", "BFT"];
@@ -60,6 +66,9 @@ pub fn detect_log_type(path: &str, text: &str) -> LogType {
     }
     if HEG3_PREFIXES.iter().any(|p| upper.starts_with(p)) {
         return LogType::HegAutotest3;
+    }
+    if text.contains(ANCHOR_FACTORY_V3) {
+        return LogType::FactoryAutoTestVer3;
     }
     if text.contains(ANCHOR_OA3_START) || text.contains(ANCHOR_HASH) {
         return LogType::EtestOa3;

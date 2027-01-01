@@ -32,25 +32,37 @@ fn build_profile_for(target: &str, cfg: &SearchConfig, app_dir: &str) -> UploadP
         lot_fallback: cfg.upload_lot.clone(),
         operator_fallback: cfg.upload_operator.clone(),
         target_label: if target == "shj" { "SHJ服务器".into() } else { "视源客户服务器".into() },
+        target_key: target.to_string(),
         ..Default::default()
     };
     if target == "shj" {
-        p.cli_path = resolve_cli_named(&cfg.cli_path, app_dir, "shj-oa3-upload.exe");
+        // SHJ 永远用内置 shj-oa3-upload.exe，不读视源专属的 cfg.cli_path（两目标配置互不串用）
+        p.cli_path = resolve_cli_named("", app_dir, "shj-oa3-upload.exe");
         // --log-dir ~log_dir~：把每台日志的原始 .log 一起上传（CLI 从该目录找 payload.log_file）
         // 工站：配置了「工站名」就用它（station_override 覆盖 payload.station）；
         // 留空则用日志自己的工位任务（task_tag，如 FFT / IFT / OA3），缺失才回落到 --station OA3。
         // 工站码：配置了才上报（details.legacy.station_code，平台会与映射核对）；留空不上报。
-        p.args = "upload --stdin --secret-key ~secret_key~ --base ~base_url~ --station OA3 --log-dir ~log_dir~".to_string();
+        // 2026-12-19 自识别类型：不再硬编码 `--station OA3`；工站由 CLI 按判型/日志字段自动解析
+        // （OA3 判型仍落 OA3；其它类型取 payload.station＝日志 task_tag，缺失取文件名前缀）。
+        // 若配置了工站名，仍通过 station_override 覆盖到 payload.station 强制生效。
+        p.args = "upload --stdin --secret-key ~secret_key~ --base ~base_url~ --log-dir ~log_dir~".to_string();
         p.use_stdin = true;
         p.station_override = {
             let s = cfg.upload_station_name.trim();
             if s.is_empty() { None } else { Some(s.to_string()) }
         };
         p.station_code = cfg.upload_station_code.trim().to_string();
-        p.secret_key = if cfg.secret_key.trim().is_empty() {
-            format!("{}:{}", cfg.shj_username.trim(), cfg.shj_password)
+        // SHJ 专属凭证：shj_secret_key（token / 用户:口令）优先，留空才回退 [shj] 账号口令；不读视源 SecretKey。
+        // 凭证：配置里的 shj_secret_key > [shj] 账号口令；两者都没有时留空（不要把 ":" 传给 CLI）——
+        // CLI 参数为空会回退它自己的环境变量 SHJ_UPLOAD_SECRET / SHJ_USERNAME+SHJ_PASSWORD（CLI 优先使用）。
+        let sk = cfg.shj_secret_key.trim();
+        let u = cfg.shj_username.trim();
+        p.secret_key = if !sk.is_empty() {
+            sk.to_string()
+        } else if !u.is_empty() || !cfg.shj_password.is_empty() {
+            format!("{}:{}", u, cfg.shj_password)
         } else {
-            cfg.secret_key.trim().to_string()
+            String::new()
         };
         p.extra_vars = vec![("base_url".to_string(), cfg.shj_base_url.trim().to_string())];
     } else {
@@ -58,7 +70,8 @@ fn build_profile_for(target: &str, cfg: &SearchConfig, app_dir: &str) -> UploadP
         p.cli_path = resolve_cli_named(&cfg.cli_path, app_dir, "intunehelper_cli.exe");
         p.args = cfg.args.clone();
         p.use_stdin = cfg.use_stdin();
-        p.secret_key = cfg.secret_key.clone();
+        // 视源专属 SecretKey（旧 secret_key 已在加载时迁移到 intune_secret_key）；不读 SHJ 字段。
+        p.secret_key = cfg.intune_secret_key.clone();
     }
     p
 }
@@ -117,6 +130,105 @@ pub fn filter_cfg_from_cfg(cfg: &SearchConfig, app_dir: &str) -> FilterRunCfg {
     rcfg
 }
 
+/// CLI（--auto）凭证/地址的环境变量覆盖（运行期，仅内存；不写回 findany.toml）：
+/// 配置文件里可以不保存 SHJ 账号口令、视源 SecretKey；启动 findany --auto 前用环境变量提供即可，
+/// 且环境变量优先于配置文件（CLI 参数/环境 > 配置文件）。支持的变量：
+/// - SHJ 地址：SHJ_BASE / FINDANY_SHJ_BASE
+/// - SHJ 账号口令：SHJ_USERNAME / FINDANY_SHJ_USERNAME、SHJ_PASSWORD / FINDANY_SHJ_PASSWORD
+/// - SHJ 凭证（token 或 用户:口令，等价 CLI --secret-key）：SHJ_UPLOAD_SECRET / FINDANY_SHJ_SECRET_KEY
+/// - 视源客户服务器 SecretKey：INTUNE_SECRET_KEY / FINDANY_INTUNE_SECRET_KEY / INTUNEHELPER_SECRET_KEY
+pub fn apply_env_overrides(cfg: &mut SearchConfig) {
+    fn first_env(names: &[&str]) -> Option<String> {
+        for n in names {
+            if let Ok(v) = std::env::var(n) {
+                let t = v.trim();
+                if !t.is_empty() {
+                    return Some(t.to_string());
+                }
+            }
+        }
+        None
+    }
+    if let Some(v) = first_env(&["SHJ_BASE", "FINDANY_SHJ_BASE"]) {
+        cfg.shj_base_url = v;
+    }
+    if let Some(v) = first_env(&["SHJ_USERNAME", "FINDANY_SHJ_USERNAME"]) {
+        cfg.shj_username = v;
+    }
+    for n in ["SHJ_PASSWORD", "FINDANY_SHJ_PASSWORD"] {
+        if let Ok(v) = std::env::var(n) {
+            if !v.is_empty() {
+                cfg.shj_password = v; // 口令保留原样（可能含首尾空格）
+                break;
+            }
+        }
+    }
+    if let Some(v) = first_env(&["SHJ_UPLOAD_SECRET", "FINDANY_SHJ_SECRET_KEY"]) {
+        cfg.shj_secret_key = v;
+    }
+    if let Some(v) = first_env(&["INTUNE_SECRET_KEY", "FINDANY_INTUNE_SECRET_KEY", "INTUNEHELPER_SECRET_KEY"]) {
+        cfg.intune_secret_key = v;
+    }
+}
+
+/// `--auto` 一条命令直达：命令行参数覆盖配置（仅内存；优先级 CLI 参数 > 环境变量 > findany.toml）。
+/// 例：findany.exe --auto --dir D:\logs --uname shj --passwd *** --base http://192.168.127.8:8090
+///     [--secret-key <视源SecretKey>] [--shj-secret <token|用户:口令>] [--out D:\out] [--dry-run]
+pub fn apply_cli_overrides(cfg: &mut SearchConfig, cli: &CliArgs) {
+    if let Some(v) = cli.root_dir.as_ref() { cfg.root_dir = v.clone(); }
+    if let Some(v) = cli.out_dir.as_ref() { cfg.out_dir = v.clone(); }
+    if let Some(v) = cli.uname.as_ref() { cfg.shj_username = v.clone(); }
+    if let Some(v) = cli.passwd.as_ref() { cfg.shj_password = v.clone(); }
+    if let Some(v) = cli.base_url.as_ref() { cfg.shj_base_url = v.clone(); }
+    if let Some(v) = cli.shj_secret.as_ref() { cfg.shj_secret_key = v.clone(); }
+    if let Some(v) = cli.intune_secret.as_ref() { cfg.intune_secret_key = v.clone(); }
+    if let Some(v) = cli.lot_no.as_ref() { cfg.upload_lot = v.clone(); }
+    if let Some(v) = cli.operator.as_ref() { cfg.upload_operator = v.clone(); }
+    if let Some(v) = cli.station_name.as_ref() { cfg.upload_station_name = v.clone(); }
+    if let Some(v) = cli.station_code.as_ref() { cfg.upload_station_code = v.clone(); }
+    if let Some(v) = cli.target.as_ref() {
+        let mut t: Vec<String> = Vec::new();
+        for x in v.split(',').map(|s| s.trim().to_ascii_lowercase()) {
+            if matches!(x.as_str(), "intunehelper" | "shj") && !t.contains(&x) { t.push(x); }
+        }
+        cfg.upload_target = t.join(",");
+    }
+    if let Some(v) = cli.log_type.as_ref() {
+        if let Some(t) = crate::core::logfilter::autoconfig::normalize_log_type_arg(v) {
+            // 指定判型：筛选/回传都只处理该类型（如 OA3 → etest(OA3)；其它判型在回传时记「不适用：跳过」，不上传）
+            cfg.log_type = t.to_string();
+            cfg.types = if t == "auto" { vec!["auto".to_string()] } else { vec![t.to_string()] };
+        }
+    }
+    if let Some(v) = cli.work_mode.as_ref() { cfg.work_mode = v.trim().to_ascii_lowercase(); }
+    if let Some(v) = cli.dry_run { cfg.dry_run = v; }
+    if let Some(v) = cli.threads { cfg.threads = v.clamp(1, 64); }
+}
+
+/// 相对路径支持（如 `--dir ../../logs` / `--out ../../out` / 配置里的相对 root_dir）：
+/// 先按当前工作目录解析；不存在再按程序所在目录解析；最后规范化为绝对路径（便于把日志目录传给子 CLI）。
+pub fn resolve_user_path(app_dir: &str, p: &str) -> String {
+    let path = std::path::Path::new(p);
+    if p.trim().is_empty() || path.is_absolute() {
+        return p.to_string();
+    }
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let c1 = cwd.join(path);
+    let chosen = if c1.exists() {
+        c1
+    } else {
+        let c2 = std::path::Path::new(app_dir).join(path);
+        if c2.exists() { c2 } else { c1 }
+    };
+    let abs = chosen.canonicalize().unwrap_or(chosen);
+    let s = abs.to_string_lossy().to_string();
+    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        stripped.to_string()
+    } else {
+        s
+    }
+}
+
 /// 登录一次拿 token（无窗口自动化：整批回传共用这个登录态，不再逐台登录）
 fn shj_login_once(cfg: &SearchConfig) -> Result<String, String> {
     let timeout = std::time::Duration::from_secs_f64(cfg.shj_timeout_sec.max(3.0));
@@ -133,22 +245,41 @@ fn shj_login_once(cfg: &SearchConfig) -> Result<String, String> {
 /// 把 token 塞进 SHJ 目标的画像（只改 SHJ，不动「视源客户服务器」自己的 SecretKey）
 pub(crate) fn apply_shj_token(rcfg: &mut FilterRunCfg, token: &str) {
     for p in rcfg.profiles.iter_mut() {
-        if p.target_label == "SHJ服务器" {
+        if p.target_key == "shj" {
             p.secret_key = token.to_string();
         }
     }
-    if rcfg.profile.target_label == "SHJ服务器" {
+    if rcfg.profile.target_key == "shj" {
         rcfg.profile.secret_key = token.to_string();
     }
 }
 
 /// 无窗口自动化：跑完返回退出码（0=成功，1=有失败项，2=首次生成模板）
 pub fn run_headless(cli: &CliArgs, app_dir: &str) -> i32 {
+    if let Some(v) = cli.log_type.as_deref() {
+        if crate::core::logfilter::autoconfig::normalize_log_type_arg(v).is_none() {
+            println!(
+                "[findany] --type/--log-type 不支持：{v}（可选：auto / OA3 / etest / e-autotest / 海格旧测试2 / 海格旧测试3 / 视源测试3）"
+            );
+            return 1;
+        }
+    }
     let path = crate::core::logfilter::autoconfig::resolve_path(cli, app_dir);
     let mut cfg;
     if path.is_file() {
         // 统一走 load_config：解析 + 老档自愈回写（与 GUI 同一套规则）
         cfg = crate::core::logfilter::autoconfig::load_config(&path);
+    } else if cli.has_runtime_overrides() {
+        // 没有 findany.toml 也能一条命令跑：默认配置 + 命令行参数（默认数据回传档）
+        cfg = SearchConfig::default();
+        cfg.work_mode = "upload".into();
+        cfg.enabled = true;
+        cfg.log_type = "auto".into();
+        cfg.cache_capacity_rows = 100_000;
+        cfg.batch_dirs = true;
+        cfg.dry_run = false;
+        cfg.upload_target = "shj".into();
+        cfg.process_priority = "below_normal".into();
     } else {
         {
             // 与 Python 一致：找不到 toml 就输出一份默认模板并提示，而不是直接报错
@@ -162,6 +293,17 @@ pub fn run_headless(cli: &CliArgs, app_dir: &str) -> i32 {
             println!("[findany] 编辑 root_dir 与 upload.* 后重新运行 --auto");
             return 2;
         }
+    }
+    // CLI 运行期凭证/地址：环境变量优先于配置文件（配置里可以不存 SHJ 账号口令 / 视源 SecretKey；不落盘）
+    apply_env_overrides(&mut cfg);
+    // 命令行参数最优先（--uname/--passwd/--base/--dir/--secret-key(视源)/--shj-secret 等；不写回配置）
+    apply_cli_overrides(&mut cfg, cli);
+    // 相对路径（../../logs 等）解析为绝对路径：当前工作目录优先，其次程序目录
+    if !cfg.root_dir.trim().is_empty() {
+        cfg.root_dir = resolve_user_path(app_dir, cfg.root_dir.trim());
+    }
+    if !cfg.out_dir.trim().is_empty() {
+        cfg.out_dir = resolve_user_path(app_dir, cfg.out_dir.trim());
     }
     cfg.resolve_out_dir(std::path::Path::new(app_dir));
     // 资源控制：无窗口模式也要按配置调低进程优先级（服务器上别抢生产任务）

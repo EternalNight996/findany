@@ -35,7 +35,8 @@ fn default_ui_refresh_ms() -> i64 {
     200
 }
 fn default_upload_types() -> Vec<String> {
-    vec!["etest(OA3)".into()]
+    // "auto" = 自动识别全部已识别判型（OA3/etest/e-autotest/海格旧测试2/3）
+    vec!["auto".into()]
 }
 fn default_upload_args() -> String {
     "upload --stdin --secret-key ~secret_key~".into()
@@ -56,7 +57,7 @@ fn default_true() -> bool {
     true
 }
 fn default_shj_base_url() -> String {
-    "http://127.0.0.1:18081".into()
+    "https://api.heg-shj.com".into()
 }
 fn default_shj_auth_mode() -> String {
     crate::core::snquery::AUTH_AUTO.into()
@@ -121,7 +122,12 @@ pub struct SearchConfig {
     /// 参与回传的判型（自动模式下仅这些类型回传）
     pub types: Vec<String>,
     pub cli_path: String,
+    /// 旧字段：两目标曾共用。仅作旧配置兼容读取，运行时不再使用（迁移到 intune_secret_key / shj_secret_key）。
     pub secret_key: String,
+    /// 视源客户服务器 SecretKey（旧字段 `secret_key` 的语义迁移到这里）
+    pub intune_secret_key: String,
+    /// SHJ 凭证覆盖（token / 用户:口令；普通情况留空，用 [shj] 登录态）
+    pub shj_secret_key: String,
     pub args: String,
     /// 回传目标：`intunehelper` 视源客户服务器（通用 CLI）/ `shj` SHJ服务器（OA3 过站）。
     /// 非法值加载时回落到 `shj`。
@@ -138,7 +144,7 @@ pub struct SearchConfig {
     pub max_retries: i64,
 
     // ---------- [shj] 在线查询（SHJ 观星台） ----------
-    /// 服务端地址（只支持 http://，厂内局域网直连；走 Web 反代时填反代地址）
+    /// 服务端地址（支持 http:// 与 https://；新域名 https://api.heg-shj.com，也可填厂内地址）
     pub shj_base_url: String,
     /// 登录账号：SHJ 账号或 MES 账号（由 `shj_auth_mode` / 服务端提示决定走哪个入口）
     pub shj_username: String,
@@ -210,12 +216,16 @@ impl Default for SearchConfig {
             types: default_upload_types(),
             cli_path: String::new(),
             secret_key: String::new(),
+            intune_secret_key: String::new(),
+            shj_secret_key: String::new(),
             args: default_upload_args(),
             upload_target: "shj".into(),
             upload_operator: String::new(),
             upload_lot: String::new(),
-            upload_station_name: "OA3".into(),
-            upload_station_code: "SHJ001".into(),
+            // 工站留空 = 自动：OA3 判型用 OA3；其它取日志 task_tag / 文件名前缀；
+            // 工站码留空 = 不上报（平台只校验「已填但不等」；需要核对时再显式配置）。
+            upload_station_name: String::new(),
+            upload_station_code: String::new(),
             timeout_sec: default_upload_timeout(),
             max_retries: default_upload_retries(),
             shj_base_url: default_shj_base_url(),
@@ -242,17 +252,14 @@ impl Default for SearchConfig {
 
 impl SearchConfig {
     /// 校验，返回错误列表（空=通过）。与 Python 版逐条对齐。
-    /// 回传目标列表：`upload_target` 支持逗号分隔多选（如 `intunehelper,shj`，同一批同步回传两个目标）。
-    /// 未知值忽略；全空时回落 SHJ（与旧行为一致）。
+    /// 回传目标列表：`upload_target` 支持逗号分隔多选（如 `intunehelper,shj`）。
+    /// 未知值忽略；**全空返回空列表（未选目标）**——不静默回落 SHJ。
     pub fn upload_target_list(&self) -> Vec<String> {
         let mut v: Vec<String> = Vec::new();
         for t in self.upload_target.split(',').map(|s| s.trim().to_ascii_lowercase()) {
             if matches!(t.as_str(), "intunehelper" | "shj") && !v.contains(&t) {
                 v.push(t);
             }
-        }
-        if v.is_empty() {
-            v.push("shj".into());
         }
         v
     }
@@ -283,9 +290,9 @@ impl SearchConfig {
         }
         if self.work_mode == "snquery" {
             // 在线查询档：不扫目录，只校验「服务端 + 账号 + SN 清单」
-            if !self.shj_base_url.trim().starts_with("http://") {
+            if !self.shj_base_url.trim().starts_with("http://") && !self.shj_base_url.trim().starts_with("https://") {
                 errs.push(format!(
-                    "SHJ 服务端地址要以 http:// 开头（当前：{}）",
+                    "SHJ 服务端地址要以 http:// 或 https:// 开头（当前：{}）",
                     if self.shj_base_url.trim().is_empty() { "(空)" } else { self.shj_base_url.trim() }
                 ));
             }
@@ -328,30 +335,31 @@ impl SearchConfig {
             if !["parse", "upload", "retry", "filter"].contains(&wm) {
                 errs.push("工作模式不合法".to_string());
             }
-            // 只有「真会回传」的档才校验回传参数：日志解析档不联网，secret_key 留空也能跑。
-            let uploads = self.is_upload_mode() || (wm == "filter" && self.enabled);
+            // 只有「真会回传」的档才校验回传参数：日志解析档不联网，凭证留空也能跑。
+            // 历史结果重传（retry）也真回传 → 同样校验目标/凭证（重传只支持 etest(OA3)）。
+            let uploads = self.is_upload_mode() || wm == "retry" || (wm == "filter" && self.enabled);
             if uploads {
                 // 回传目标支持多选（逗号分隔）：intunehelper,shj
                 let targets = self.upload_target_list();
                 let is_shj = targets.iter().any(|t| t == "shj");
-                let shj_account_ok = is_shj
-                    && !self.shj_username.trim().is_empty()
-                    && !self.shj_password.is_empty();
-                if !self.dry_run && self.secret_key.trim().is_empty() && !shj_account_ok {
-                    errs.push("正式回传需填写 SecretKey（dry-run 可留空）".to_string());
-                }
+                let is_int = targets.iter().any(|t| t == "intunehelper");
                 if targets.is_empty() {
                     errs.push("回传目标至少选一个（视源客户服务器 / SHJ服务器）".to_string());
                 }
+                // 视源客户服务器：正式回传必须有自己的 SecretKey（dry-run 可留空）
+                if is_int && !self.dry_run && self.intune_secret_key.trim().is_empty() {
+                    errs.push("正式回传需填写视源客户服务器的 SecretKey（dry-run 可留空）".to_string());
+                }
                 // SHJ 目标：服务端 + 账号（账号口令在 [shj] 段，与 SN 在线查询共用）
                 if is_shj {
-                    if !self.shj_base_url.trim().starts_with("http://") {
-                        errs.push("SHJ 回传的服务端地址要以 http:// 开头".to_string());
+                    if !self.shj_base_url.trim().starts_with("http://") && !self.shj_base_url.trim().starts_with("https://") {
+                        errs.push("SHJ 回传的服务端地址要以 http:// 或 https:// 开头".to_string());
                     }
                     let has_account = !self.shj_username.trim().is_empty() && !self.shj_password.is_empty();
-                    if !has_account && self.secret_key.trim().is_empty() {
+                    if !has_account && self.shj_secret_key.trim().is_empty() {
                         errs.push("SHJ 回传需要 [shj] 账号口令（或直接填 SHJ 凭证 token）".to_string());
                     }
+                    // SHJ 回传类型只保留一个：自动识别（全部类型）。types 由加载时归一为 ["auto"]，无需再校验。
                 }
                 if self.timeout_sec <= 0.0 {
                     errs.push("回传超时需大于 0 秒".to_string());

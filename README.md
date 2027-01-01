@@ -134,11 +134,11 @@ findany --uitest                         # 验证表格虚拟化：每帧只渲�
 
 | 配置项 | 说明 | 默认 |
 | --- | --- | --- |
-| 判型（解析 / 回传两档都有） | 自动识别 / etest(OA3) / etest / e-autotest / 海格旧测试2 / 海格旧测试3 | 自动识别 |
-| 回传目标 | **视源客户服务器**（通用 CLI `intunehelper_cli.exe`，参数模板可配）/ **SHJ服务器**（观星台 OA3 过站，内置 `shj-oa3-upload.exe`，站点固定 OA3） | SHJ服务器 |
-| 回传类型（仅数据回传档） | 解析出来的判型里哪些参与回传（单选取值，默认只回传 OA3） | etest(OA3) |
+| 判型（解析 / 回传两档都有） | 自动识别 / etest(OA3) / etest / e-autotest / 海格旧测试2 / 海格旧测试3 / 视源测试3 | 自动识别 |
+| 回传目标 | **视源客户服务器**（通用 CLI `intunehelper_cli.exe`，参数模板可配）/ **SHJ服务器**（观星台，内置 `shj-oa3-upload.exe`，**2026-12-19 起自动识别日志类型**） | SHJ服务器 |
+| 回传类型（仅数据回传档） | 解析出来的判型里哪些参与回传。固定 `auto` = **自动识别全部已识别类型**（etest(OA3) / etest / e-autotest / 海格旧测试2 / 海格旧测试3 / 视源测试3）；未知类型不回传 | `auto` |
 | 界面（两档共用） | 与通用扫描**共享**：扫描目录 / 输出目录 / 并发线程数 / 编码 / 文件扩展名 / 选项（递归子目录、留存命中日志）；扫描专属项（关键字 / 匹配模式 / 大小写敏感 / 记录未命中）自动**隐藏** | — |
-| 判型规则 | 文件名 `AUTO2`→e-autotest；`IFT-START`/`SN` 前缀→海格旧测试2；`IFT/CLEAN/BURN/FFT/BATTERY/BFT*` 前缀→海格旧测试3；含 `OA3 inject Start`/`<HardwareHash>`→etest(OA3)；首行含 `: e-autotest`→e-autotest；尾部 `R<{`→etest；其余=未知（对齐 heg-admin-log `parse_path_type` 顺序） | — |
+| 判型规则 | 文件名 `AUTO2`→e-autotest；`IFT-START`/`SN` 前缀→海格旧测试2；`IFT/CLEAN/BURN/FFT/BATTERY/BFT*` 前缀→海格旧测试3；含 `DesktopFactoryAutoTestVer3.`→视源测试3（老 `DesktopFactoryAutoTestVer5.8.0` 的 `*_PCBTest.log` 仍=未知→跳过）；含 `OA3 inject Start`/`<HardwareHash>`→etest(OA3)；首行含 `: e-autotest`→e-autotest；尾部 `R<{`→etest；其余=未知（未知跳过不回传） | — |
 | 回传判定 | 退出码 0 且 stdout `status∈{accepted, duplicate_accepted}` 双确认=成功；12=冲突转人工；其余=失败。回传档**必然回传**（界面上没有「启用回传」开关） | — |
 | dry-run | 只组包校验四字段，不调上传程序、不碰网 | 开 |
 | SHJ 服务端 / 账号 | 与「SN 在线查询」共用 `[shj]` 段（base_url / username / password）；凭证也可用 token 覆盖 | 空 |
@@ -152,6 +152,21 @@ findany --uitest                         # 验证表格虚拟化：每帧只渲�
 | 扫描目录 | 一个输入框：指向**目录**按目录扫描，指向**单个文件**按单文件处理（v2 起取消了 SN 关联 / 单文件专用方案） | 空 |
 
 **回传判定**（移植 etest-core `check_result` 思路，规则可配）：退出码 0 且 stdout `status∈{accepted, duplicate_accepted}` 双确认=成功；退出码 12=冲突转人工（黄）；其余=失败（红）。结果审计落 `out/<时间>/upload-result.csv`（不含 Hash 与 SecretKey）。
+
+**自识别类型回传（2026-12-19，SHJ 目标）**：findany 的判型本来就在解析时自动完成（`detected_type`），现在把它随 payload 交给 CLI，由 CLI 按判型自动路由工站/方案版本/结果/明细，无需再手工按类型分别跑：
+
+| 判型 detected_type | 默认工站 | 方案版本（需预置） | 结果/明细口径 |
+| --- | --- | --- | --- |
+| `etest(OA3)` | `OA3`（兼容旧口径；显式配置工站可覆盖） | `OA3::findany` | 保留原 OA3 完整口径（OA3 汇总项 + 解析项 + 原始测试项，`details.oa3`） |
+| `etest` | 日志 `task_tag`，缺失取文件名前缀 | `FINDANY::etest` | 原始测试项 `details.apps`，结果取 `json_status`/测试项；不混入 OA3 解析项 |
+| `e-autotest` | 日志 `task_tag`（如 FFT），缺失取文件名前缀 | `FINDANY::e-autotest` | 同上；`details.legacy.findany_fields` 带设备/网络解析摘要 |
+| `海格旧测试2` | `task_tag`，缺失取文件名前缀 | `FINDANY::海格旧测试2` | 无尾部 JSON 明细时 `apps=[]`，解析字段落 `details.legacy.findany_fields` |
+| `海格旧测试3` | `task_tag`，缺失取文件名前缀（如 `BATTERY-xxx.log` → `BATTERY`） | `FINDANY::海格旧测试3` | 同上 |
+| `视源测试3`（DesktopFactoryAutoTestVer3.x） | 日志尾部 `WksNo`（如 ZS240/ZS220，可被配置的工站名覆盖） | `FINDANY::视源测试3` | TestProject 行→`details.apps`；SN/版本/操作员/BIOS/UUID/MAC/耗时进解析字段；无批次字段（用批次号兜底） |
+
+- 配置：`[upload] types = ["auto"]`（新默认）、`station_name=""`（留空=自动）、`station_code=""`（留空=不上报）；显式填写工站/工站码/`--plan-version` 时仍按显式值强制生效。
+- SHJ 侧需先执行 `node tools/shj-oa3-upload/prepare_findany_plans.cjs --base <SHJ地址> --stations "OA3,FFT,IFT,BFT,BATTERY"` 预置 6 个方案版本（含 FINDANY::视源测试3）及工站→MES 连接映射；SN 批次档案需已预置（或在线 MES 可用），否则仍会被服务端过站质量门禁拦下。
+- 仍需注意：同一 SN+同一工站重复测试/重测会被服务端「已存在 pass 记录」门禁或 `dedup_key=findany:<工站>:<SN>` 幂等拦截；历史记录测试时间按上传时间入库（如需保留原测试时间，需在回传后统一校正或改用旧库导入路径）。
 
 **产物**：`out/<YYYY-MM-DD_HH-MM-SS>/` 下按模式分别出：
 - **通用扫描**：`scan_result.xlsx`（命中/未命中明细 + 摘要）、命中文件留存；行数超 1 万降级 `scan_result.csv`（列与 xlsx 一致）。
@@ -470,6 +485,221 @@ git push -u gitee  main
 > - SSH 方式推送，无需每次输入账号密码，需先在本地 `ssh-keygen` 生成密钥并在两端添加公钥。
 > - 若提示 `Permission denied (publickey)`，检查公钥是否已添加、`ssh -T git@github.com` 是否能通。
 > - `build/`、`dist/`、`out/`、`findany.toml`、`legacy/`、`target/`、`__pycache__` 已写入 `.gitignore`，不会提交。
+
+## 版本要点（v2.4.0 正式版 · 2026-12-31 对接 SHJ 客户端自动更新）
+
+按 SHJ 客户端（shj-client）最新自动更新方案接入，业主明确要求「打包可以上传 web 端的正式版 zip」，由 `2.4.0-beta.1` 转正为稳定版本 `2.4.0`：
+
+- **服务端接口**：使用观星台「客户端更新」既有能力：`GET /api/client/version?app_key=findany&os=windows&arch=x86_64&renderer=auto&chip_vendor=all`（复用 SHJ 登录 token），下载 `download_url` 相对地址（带 Bearer token）。Web「系统 → 客户端更新」上传发布时应用选 `findany`、版本填新版本号、平台选 `windows / x86_64`、渲染 `auto`、芯片 `all`；上传包为**根目录直接放 findany.exe 等文件**的 zip（不要多套一层文件夹，**不要带 findany.toml**）。
+- **启动首检 + 新版本弹窗**：登录后自动检查一次（`update_prefs.json` 存 auto_check/interval_min/last_check_epoch/skip_version，间隔默认 60 分钟）；发现新版本弹「发现新版本 vX」窗：版本/通道/大小/更新说明、`立即升级`、`稍后`、`下次不再提醒`；`mandatory=true` 时显示强制更新红字、无稍后/不再提醒按钮。
+- **顶栏状态/快捷入口**：已登录后顶栏显示「检查更新」/「检查更新中…」/「版本已是最新」/「有新版本 立即更新」；点「有新版本 立即更新」直接下载→自动安装重启；点「版本已是最新」进入客户端更新页。
+- **项目配置 → 客户端更新 页**：本机版本（`CARGO_PKG_VERSION`）、本机类型、观星台地址、最新版本（有新版本/已是最新）、发布时间、上次检查、自动检查更新开关+间隔（5~1440 分钟，本地偏好落盘 `update_prefs.json`）、检查更新、立即更新/重启并安装、打开更新站、下载进度条/阶段文案、更新说明/错误；服务端版本低于本机时给出提示；未登录时提示先登录。
+- **下载/校验/安装**：后台线程下载更新包（进度百分比）→ SHA-256 校验 → `zip` 解压到 `<程序目录>/updates/staging-<版本>/`（校验 zip slip、根目录必须含 findany.exe）→ 自动启动独立 PowerShell 更新器（脱离 Job Object 防被杀）→ 等主进程退出 → 备份将被覆盖的文件到 `updates/backup-last` → 覆盖（**跳过 findany.toml / update_prefs.json / logs / out / updates 等用户数据**）→ 启动新版本；失败自动回滚并用备份恢复；运行中回传/解析任务时下载完成后会等任务结束再安装重启。
+- **实测（本地 mock 更新服务器 + 一次性安装目录）**：
+  - 版本查询参数：`GET /api/client/version?app_key=findany&os=windows&arch=x86_64&renderer=auto&chip_vendor=all` → 200；下载请求带 `Authorization: Bearer …`，zip 6,591,968 字节完整下载。
+  - 自动登录后首检 → 发现 `2.4.0-beta.2`（> 本机 2.4.0-beta.1）→ 自动升级钩子走完真实链路 → SHA-256 校验通过 → 解压暂存 → 更新器日志：`skip protected findany.toml` → `files updated, starting new version` → `started client pid=…`；安装目录出现更新包内 `UPDATE_TEST_MARKER.txt`；`findany.toml` 哈希前后完全一致（用户配置保留）；新版本进程已启动。
+  - 真实观星台查询 `GET /api/client/version?app_key=findany…`（真实账号）返回 `source:"env"`、版本 `1.0.0-rc.3`（服务器尚未发布 findany 更新包）；客户端会判定「服务端版本低于本机」并提示，不误报有新版本。
+- 门禁：单测 **49 passed / 0 failed**（新增 selfupdate SemVer 比较用例）；`--selftest` 187 / 186 过（仅既存 mcu `unknown=284`）；`--uitest` exit 0；正式版 exe sha `ba2697d4…`，FileVersion `2.4.0`（升级链路 E2E 在 2.4.0-beta.1 上实测，正式版仅版本号转正并重新构建）。
+- 交付：正式版文件夹 `F:\Desktop\验证\findany-v2.4.0\`；**Web 端上传用正式版 zip：`F:\MengBotJob\findany\dist\updates\findany-2.4.0-windows-x64.zip`**（及同份 `F:\Desktop\验证\findany-2.4.0-windows-x64.zip`；**未上传/未发布到观星台**，需在 Web「系统→客户端更新」上传并设为当前后线上客户端才会收到）。
+
+## 版本要点（v2.3.0 正式版 · 2026-12-31）
+
+在 v2.2.0 正式版之后的全部客户验证改动（r1–r19）合并转正，稳定版本号 **v2.3.0**（业主 2026-12-31 明确要求「打包正式版」）：
+
+- **自识别类型回传 2.0**：回传目标独立选择（视源客户服务器只接收 `etest(OA3)`；SHJ 自动识别全部已识别类型）；新增判型 **视源测试3**（DesktopFactoryAutoTestVer3.x 旧平台：TestProject 行 + 尾部 JSON（Barcode/AutoTestVersion/WorkerNo/WksNo 等），提取测试项/MAC/BIOS/UUID/操作员/耗时）与 **海格旧测试3** hg-autotest 3.0.9 logger 格式（扩展扩展APP 行、@锚点、LAN/EtherCAT 网卡分类）；老 `*_PCBTest.log`（Ver5.8 假数据）与串口/工具 `.txt` 判未知自动跳过；历史结果重传全判型路由、46 列明细 + 6 个判型专属 sheet + 汇总。
+- **SHJ 回传强化**：新域名默认 `https://api.heg-shj.com`（旧 `api.shj.com` 配置自动迁移）；findany 与回传 CLI 支持 HTTPS，`*.heg-shj.com` 跳过证书/主机名校验（系统 SChannel/native-tls）；CLI 默认 base 新域名；`prepare_findany_plans.cjs` 自动跳过该域 Node TLS 校验、预置 6 个承接方案；新服务器已补建 `OA3::findany`、`FINDANY::etest/e-autotest/海格旧测试2/海格旧测试3/视源测试3` 及 FFT/IFT/BFT/BATTERY 工站映射。
+- **测试项结果完整 MAC**：`details.apps` 追加 `有线MAC / 无线MAC / 蓝牙MAC` 三项（source=findany-parse，全量分号 MAC 不截断，空类别不生成；所有判型与历史重传生效）。
+- **CLI 一条命令 & --gui**：`findany.exe --auto/--gui --uname --passwd [--base] --log-dir [--type OA3|auto|...] [--dry-run] [--out] [--secret-key 视源秘钥] [--lot] [--mode] ...`；`--auto` 无窗口跑完退出，`--gui` 自动登录 SHJ 后直接进入数据回传主界面实时显示日志/进度/结果表；配置文件可不保存 SHJ 账号口令与视源 SecretKey（参数/环境变量，仅内存不落盘）；`--type OA3` 只回传 OA3、其它判型不适用跳过（GUI 下同样生效）。
+- **界面与默认配置**：回传/筛选结果表 **完整显示 SN（列宽 420、不截断）+ 新增批次号列（mo_lot_no）**；默认配置面向旧服务器批量回传（cache=100000、batch_dirs=true、process_priority=below_normal、work_mode=upload、target=shj、types=auto、dry_run=false、station/凭证留空）；日志相对路径 `../../logs` 支持（cwd 优先、其次 exe 目录）；`LOG`/串口等未知跳过。
+- **运行时打包**：`VCRUNTIME140.dll`、`vcruntime140_1.dll` 默认放程序根目录（与 `findany.exe` 同级）。
+- **正式版包**：`F:\Desktop\验证\findany-v2.3.0\` 与 `F:\MengBotJob\findany\dist\findany-v2.3.0\`（文件夹交付，无 zip）。
+
+## 版本要点（v2.2.0-auto-type-ui-20261231-r19 `--gui` 自动执行直接停在主界面/结果表）
+
+- 修复 r18 `--gui` 自动登录成功后界面停在「项目配置（通用配置）」页的问题：`poll_login` 登录成功时若 `auto_mode`（--gui / 自动执行）直接进入 `View::Main`（不再跳 Config）；自动开跑前也强制 `view = View::Main`。现在 `--auto --gui --uname … --passwd … --log-dir … --type OA3` 登录后直接显示 **数据回传主界面**：实时日志/进度、「回传结果」表（完整 SN + 批次号）、完成后弹「数据回传完成」窗（可打开输出目录/延时/取消自动关）。
+- 普通（非 --gui）登录仍按原逻辑进入项目配置页；`--gui` 登录失败仍停登录页提示，手动登录成功后也回主界面。
+- 门禁：单测 48/48；`--selftest` 187 / 186 过（仅既存 mcu `unknown=284`）；`--uitest` exit 0；exe sha `d5d49e58…`；交付文件夹（无 zip，含 VC 运行时 DLL）。
+
+## 版本要点（v2.2.0-auto-type-ui-20261231-r18 `--gui`：带界面自动执行并实时显示进度）
+
+- **`--gui` 参数**：与 `--auto` 及全部运行期覆盖参数（`--uname/--passwd/--base/--dir/--out/--type/--mode/--dry-run/--secret-key/--lot` 等）同用，打开 **GUI 窗口**自动执行并在界面实时显示进度日志/结果表；也可单独用 `--gui`（用配置文件/参数自动开跑）。
+  - 例：`findany.exe --uname shj --passwd "***" --log-dir ../../logs --type OA3 --gui`（或前面加 `--auto` 同样走 GUI）
+  - `--gui` 模式下：自动登录 SHJ（用 `--uname/--passwd` 传入的账号口令，不要求勾「记住密码」；只用于本次内存，不写回 findany.toml），等后台登录拿到 token 后再自动开始任务；登录失败则停在界面提示，不会死循环重试。
+  - `--type OA3` 在 GUI 模式同样生效：显示「SHJ 回传类型：etest(OA3)（--type 指定）」，非 OA3 判型不适用跳过（修复了界面每次渲染把 types 重置为 auto 的问题）。
+  - 不带 `--gui` 时 `--auto` 行为不变（无窗口跑完退出）；双击 exe 仍为普通 GUI（不自动开跑，除非配置 auto_start=true）。
+- **实测（r18 exe，mock SHJ）**：
+  - `--auto --gui --dir <单个 OA3 日志> --type OA3 --mode upload --dry-run --out …` → 自动登录，界面任务实际执行，产物输出 1/1 dry-run 1（日志：回传类型 auto 修复后，混合夹具测试见下）
+  - `--auto --gui --dir doc/etest-log --type OA3 --mode upload --dry-run` → 自动登录 → 提取 356/356、dry-run 3、不适用 66；GUI 日志「SHJ 回传类型：etest(OA3)」「[1/4] … dry-run」实时输出，任务结束后按配置倒计时自动关窗。
+- 门禁：单测 48/48；`--selftest` 187 / 186 过（仅既存 mcu `unknown=284`）；`--uitest` exit 0；exe sha `7c3b509f…`；交付文件夹（无 zip，含 VC 运行时 DLL）。
+
+## 版本要点（v2.2.0-auto-type-ui-20261231-r17 CLI 指定判型：`--type OA3`）
+
+- `findany.exe --auto` 新增 **`--type`**（别名 `--log-type` / `--types`）：只处理并回传指定判型。
+  - `--type OA3`（或 `oa3` / `etest(OA3)`）→ 只回传 OA3；`etest(OA3)` 强制检测走 OA3 真伪校验（非 OA3 锚点的日志不会假判 OA3）
+  - 其它取值：`etest`、`e-autotest`、`海格旧测试2`、`海格旧测试3`、`视源测试3`；`--type auto` 恢复全部自动识别（默认）
+  - 运行期同时设置 `filter.log_type` 与 SHJ 回传白名单 `types=[指定类型]`：其它判型记「跳过/不适用：SHJ 当前回传类型（etest(OA3)）未包含 …」并计入「不适用 N」，不调用 CLI、不计失败；非法取值直接报错退出（列出可选值）。
+  - 例：`findany.exe --auto --uname shj --passwd "***" --log-dir ../../logs --type OA3`
+- 实测：`doc/etest-log`（含 OA3 与 e-autotest 等混合）`--mode upload --dry-run --type OA3` → 提取 356/356（未知 286）、dry-run 3、不适用 66（其它判型全跳过，只有 OA3 进入回传）；`--type BOGUS` 报不支持并退出 1。
+- 门禁：单测 48/48；`--selftest` 187 / 186 过（仅既存 mcu `unknown=284`）；`--uitest` exit 0；exe sha `5d4bc71f…`；交付文件夹（无 zip，含 VC 运行时 DLL）。
+
+## 版本要点（v2.2.0-auto-type-ui-20261231-r16 回传结果表：完整 SN + 批次号列）
+
+- **回传结果 / 筛选结果表（`filter_table`）**：新增 **`批次号`（`mo_lot_no`）列**（初始宽 250、最小宽 220）；`SN` 列加宽（初始 420、最小 380，必要时表格横向滚动），并且 `SN`、`批次号` 两列文本**不再做字符截断**，完整显示整串 SN 与批次号（例如 `MT71I2GSF-2HG26070557X0010001`、`HEG-YKCBU2607055701` 及带 `$…` 后缀的长 SN）。
+- 同步带入 2026-12-30 的 CLI 改动：`shj-oa3-upload.exe` 在 `details.apps` 测试项结果附加 有线MAC/无线MAC/蓝牙MAC 完整项（sha `b8c0b968…`，268800B）。
+- 默认打包仍带 `VCRUNTIME140.dll`、`vcruntime140_1.dll` 于程序根目录（与 `findany.exe` 同级）。
+- 门禁：单测 48/48；`--selftest` 187 / 186 过（仅既存 mcu `unknown=284`）；`--uitest` exit 0；包内冒烟 exit 0。exe sha `bec903a6…`；交付文件夹（无 zip）。
+
+## 版本要点（v2.2.0-auto-type-ui-20261229-r15 SHJ 上传异常修复：新服务器方案版本/工站映射 + CLI 同步）
+
+- **测试项结果附加完整 MAC 信息（2026-12-30）**：`shj-oa3-upload.exe` 组 `details.apps` 时，从 payload 的 `lan` / `wifilan` / `bluetooth` 生成 `有线MAC` / `无线MAC` / `蓝牙MAC` 三个解析项（`source=findany-parse`，状态随记录 pass/fail，值保留分号分隔的**全部** MAC，不截断），所有判型（OA3/etest/e-autotest/海格旧测试2/3/视源测试3）及历史结果重传统一生效；空类别不生成空项。OA3 顺序：OA3汇总项 → 解析项 → MAC 信息项 → 原始测试项；其它类型：原始测试项 → MAC 信息项。新 CLI sha `b8c0b968…`（268800B），CLI 单测 5 passed（新增 `mac_parse_items_are_complete`），mock 捕获实测 e-autotest 与 OA3 的 POST `details.apps` 均含完整 MAC 项。
+- **运行时打包**：`packaging\vcruntime\VCRUNTIME140.dll`、`vcruntime140_1.dll` 默认随包放在程序根目录（与 `findany.exe` 同级）；`just dist` 已通过 `pack-vcruntime` 自动复制，手工/验证包打包也需一并复制（源：`F:\Desktop\shj-client-v1.0.0-rc.4-20261229-1141\features\plugins\eternal\`，SHA256 见 `packaging\vcruntime\SOURCE.txt`）。
+- **现象与根因**：`https://api.heg-shj.com` 新服务器上原先只有 1 个方案版本「板卡工控测试方案 1.1.0」，没有 findany 回传需要的 `OA3::findany`、`FINDANY::etest/e-autotest/海格旧测试2/海格旧测试3/视源测试3`，CLI 上传被平台过站质量门禁拦截：
+  `过站质量拦截：【过站拦截】上报的 plan_version=FINDANY::e-autotest 在本租户找不到对应方案版本`；且 FFT/IFT/BFT/BATTERY 工站未绑定「工站 → MES 连接映射」。
+  已用 `prepare_findany_plans.cjs` 在新服务器上补建 6 个方案版本（`OA3::findany` + 5 个 `FINDANY::*`），并补齐 FFT/IFT/BFT/BATTERY 工站映射（OA3 原有映射不变）。实测再传已越过方案/工站门禁，进入业务校验（示例不存在 SN 返回「SHJ 内部没有 SN … 的有效工单/批次档案」）。正式放量前仍需在新服务器导入对应 SN+批次档案。
+- **findany 包内 CLI 同步为支持 `*.heg-shj.com` 跳过证书校验的 12-28 版**（sha `5a2a40e4…`，267776 字节）；之前 `doc\shj-oa3-upload\shj-oa3-upload.exe` 与 `target\release\shj-oa3-upload.exe` 仍是 r13 的严格证书校验旧版（sha `413f8e93…`），已一并替换。findany r14 已对 `*.heg-shj.com` 跳过 TLS 证书/主机名校验（`snquery.rs`）。
+- `prepare_findany_plans.cjs`：对 `*.heg-shj.com` 脚本内自动关闭 Node TLS 证书校验（不再需要手工设 `NODE_TLS_REJECT_UNAUTHORIZED=0`）；重复执行幂等（实测第二次输出全部「已存在/已就绪」）。
+- 说明：本轮未在正式服务器上创建测试用测试记录；上传通路的代码侧（findany → CLI → 平台业务门禁）已通过实测推进到 SN 档案校验。真实可入档的 SN（批次档案已在新服务器存在、同工站无重复记录）上传即可过站。
+- 门禁：findany 单测 48/48；`--selftest` 187 项 / 186 过（仅既存 mcu `unknown=284`）；`--uitest` exit 0；CLI `cargo test` 4 passed；包内冒烟 exit 0。
+- 交付按业主偏好：**r15 给文件夹，不打 zip**。
+
+## 版本要点（v2.2.0-auto-type-ui-20261224-r13 SHJ 域名更新为 `https://api.heg-shj.com`）
+
+- **默认 SHJ 地址全部改为 `https://api.heg-shj.com`**：findany `DEFAULT_TOML`/`justfile`/打包 `findany.toml` 的 `[shj] base_url`、`SearchConfig::default().shj_base_url`、GUI 登录页地址提示与配置页标签、`shj-oa3-upload.exe` 的 `DEFAULT_BASE`、`prepare_findany_plans.cjs` 默认 `--base` 全部切换为新域名。
+- **旧域名自动迁移**：`findany` 加载配置时（含 `[modes.*]` 各模式），`[shj] base_url` 为旧 `https://api.shj.com` / `http://api.shj.com` 时自动改用 `https://api.heg-shj.com`（保留路径/端口，如 `/shj`；厂内 IP 或自定义地址不动，`--base`/环境 `SHJ_BASE` 仍可显式覆盖）。所以之前保存过 `https://api.shj.com` 的 `findany.toml` 不用手工改；GUI 里显示/保存时即写新域名。
+- HTTPS 能力沿用 r12（Windows 系统 TLS/SChannel，自动使用系统/企业根证书；`http://` 与 `https://` 都支持）。
+- 实测：
+  - 真实 `https://api.shj.com` 上 r12 已验证过的 HTTPS 登录/查询通道保持可用；r13 旧配置 `base_url="https://api.shj.com"` 运行时日志已显示自动迁移为 `https://api.heg-shj.com`，配置里不再命中旧域名；CLI 不传 `--base` 时错误信息显示默认连接 `api.heg-shj.com:443`。
+  - **注意**：本机当前 DNS 解析不到 `api.heg-shj.com`（NXDOMAIN/不知道这样的主机），所以未能对新域名做真实端到端登录验证；findany 返回「网络错误：解析 api.heg-shj.com:443 失败：不知道这样的主机」，CLI 返回「解析 api.heg-shj.com:443 失败」。请在能解析该域名的网络/服务器上使用（必要时先配置 DNS 或 hosts 指向 SHJ 服务器；证书需覆盖 `api.heg-shj.com`）。
+  - 门禁：findany 单测 48/48；`--selftest` **187 项 / 186 过**（新增「旧 SHJ 域名自动迁移到 api.heg-shj.com（保留路径）」「默认 SHJ 地址为 https://api.heg-shj.com」通过；仅既存 mcu `unknown=284` 失败）；`--uitest` exit 0；CLI `cargo test` 4 passed；包内冒烟 exit 0。
+
+## 版本要点（v2.2.0-auto-type-ui-20261223-r12 支持 HTTPS 新域名 `https://api.shj.com`）
+
+- **SHJ 服务端更新为 `https://api.shj.com`，findany 与回传 CLI 全面支持 HTTPS**：
+  - 默认 SHJ 地址改为 `https://api.shj.com`（findany `DEFAULT_TOML`/`justfile` 模板/打包 `findany.toml`、`SearchConfig::default().shj_base_url`、GUI 地址提示、`shj-oa3-upload.exe` 的 `DEFAULT_BASE`）；`--base` / `SHJ_BASE` / 登录页输入仍可覆盖，旧 `http://` 厂内地址继续可用。
+  - `findany` 网络层（`snquery.rs`，登录、SN 在线查询、在线检索的 HTTP）支持 `https://`：Windows 使用系统 SChannel（`schannel` crate，自动信任 Windows 证书存储中的公共根证书/企业内网根证书，如本机 `SHJ Local Dev Root CA`）；`http://` 照旧。
+  - `shj-oa3-upload.exe`（过站记录 POST、原始日志上传、登录）支持 `https://`：Windows 用 `native-tls`（SChannel，系统证书库），`http://` 照旧；CLI 默认 base 为 `https://api.shj.com`。
+  - 所有地址校验从「必须以 http:// 开头」放宽为「必须以 http:// 或 https:// 开头」（`config.rs` 两处校验、GUI 登录校验、提示文案、`cfg_center` 标签）；`https://` 不再被拦。
+- 实测（本机，真实 `https://api.shj.com`，证书由本机信任的 `SHJ Local Dev Root CA` 签发）：
+  - findany 在线查询 `--auto --base https://api.shj.com --uname ... --passwd ...`：`登录成功：shj（账号类型 shj，登录入口 /api/auth/shj-login）`，HTTPS GET `/api/pass-query/combined` 返回「平台没有匹配记录」正常；错误口令返回服务端「400 用户名或密码错误」（TLS 握手/证书验证均通过）。
+  - `shj-oa3-upload.exe` 默认 base 直连 `https://api.shj.com`：错误口令返回 `登录失败：用户名或密码错误`（TLS 通过）；HTTPS 与 HTTP 共用同一套请求/响应逻辑。
+  - mock HTTP 回归：单测 48/48；`--selftest` **185 项 / 184 过**（新增「https 地址被接受」「非 http(s) 地址被拦」；仅既存 mcu `unknown=284` 失败）；`--uitest` exit 0；CLI `cargo test` 4 passed；包内冒烟 exit 0。
+- 说明：本机 rsproxy 离线缓存缺 `native-tls`，findany 直接依赖 `schannel`（rsproxy 已有）；`shj-oa3-upload` 用 crates.io 缓存里的 `native-tls`。Linux 版 findany 的 HTTPS 暂未启用（`connect_stream` 会明确提示当前平台暂不支持 HTTPS），Windows 版为本轮交付目标。
+
+## 版本要点（v2.2.0-auto-type-ui-20261220-r11 默认地址固定 / 相对日志目录 `../../logs`）
+
+- **SHJ 地址默认固定 `http://192.168.127.8:8090`**：findany `DEFAULT_TOML`/`justfile`/打包 `findany.toml` 的 `[shj] base_url`、`SearchConfig::default().shj_base_url`、`shj-oa3-upload.exe` 的 `DEFAULT_BASE`、GUI 地址输入提示 全部改为该厂内地址。`--base` / 环境 `SHJ_BASE` 仍可覆盖（本地 mock/测试时显式传）。
+- **日志目录支持相对路径 `../../logs`**（`--dir` / `--log-dir` 以及配置文件里的相对 `root_dir`/`out_dir`）：`findany --auto` 先按当前工作目录解析；不存在再按程序所在目录解析；规范化为绝对路径后扫描并把父目录传给 CLI 上传原始日志。
+- `shj-oa3-upload.exe --log-dir ../../logs` 同样支持相对路径：先按当前工作目录找 `.log`；找不到再按程序所在目录找（实测 `log_status=ok`）。
+- **最简一条命令**（默认地址 192.168.127.8:8090、默认数据回传/自动判型/目标 SHJ、默认输出到程序目录 out）：
+```powershell
+findany.exe --auto --uname shj --passwd "***" --log-dir ../../logs
+```
+  `../../logs` 既可按启动时工作目录，也可按 `findany.exe` 所在目录（旧服务器把 findany 放两层子目录里、日志在 `../../logs` 即可）。
+- 实测：exe 放 `tool\bin`、日志在 `../../logs`、从别的目录启动 → `--auto --log-dir ../../logs --uname shj --passwd *** --base http://127.0.0.1:18096`（mock 覆盖）→ 提取 1/1、成功 1 accepted；cwd 相对 `../../logs` 同样通过；直接 CLI `--log-dir ../../logs\26070662` → accepted + `log_status=ok`。
+- 门禁：单测 48/48；`--selftest` 184 项 / 183 过（仅既存 mcu `unknown=284`）；`--uitest` exit 0；CLI 单测 4 passed；包内冒烟 exit 0。
+
+## 版本要点（v2.2.0-auto-type-ui-20261220-r10 CLI 一条命令跑完：--uname/--passwd 等运行期覆盖）
+
+业主口径：「要用 CLI `--uname --passwd` 这种方式，一条命令就跑完了」。`findany.exe --auto` 新增运行期覆盖参数（仅内存，**不写回 findany.toml、不落盘**；优先级 **CLI 参数 > 环境变量 > 配置文件**）：
+
+| 参数 | 说明 |
+|---|---|
+| `--uname <账号>`（别名 `--username`/`--user`） | SHJ 登录账号 |
+| `--passwd <口令>`（别名 `--password`） | SHJ 登录口令 |
+| `--base <URL>`（别名 `--base-url`/`--url`） | SHJ 服务端地址 |
+| `--shj-secret <token\|用户:口令>`（别名 `--shj-token`） | SHJ 凭证覆盖（给了它就不再登录换 token） |
+| `--secret-key <视源SecretKey>`（别名 `--intune-secret`/`--intune-secret-key`/`--intune-key`） | 视源客户服务器 SecretKey |
+| `--dir <日志目录或单个.log>`（别名 `--root`/`--root-dir`/`--log-dir`） | 扫描根目录/单文件 |
+| `--out <输出目录>`（别名 `--out-dir`） | 产物目录 |
+| `--mode <upload\|parse\|retry\|snquery\|scan>` | 工作模式（默认配置已是 upload） |
+| `--target <shj\|intunehelper\|intunehelper,shj>` | 回传目标 |
+| `--lot <批次兜底>` / `--operator <操作员兜底>` | 日志缺批次/操作员时兜底 |
+| `--station <工站名>` / `--station-code <工站码>` | 强制工站/工站码（默认空=自动） |
+| `--dry-run` / `--live`（`--no-dry-run`） | 演练 / 正式回传（覆盖配置） |
+| `--threads <1~64>` | 并发线程覆盖 |
+| `--config <toml>` | 仍可用；不给则用程序目录 `findany.toml`；**连 toml 都没有时**只要带了上述任一覆盖参数，也直接按默认生产配置（upload/auto/cache=100000/batch_dirs/目标 shj/非 dry-run）跑 |
+
+**一条命令示例（配置文件里不存 SHJ 账号口令 / 视源秘钥）**：
+```powershell
+F:\Desktop\验证\findany-v2.2.0-auto-type-ui-20261220-r10\windows\findany.exe --auto --dir F:\Desktop\验证\log_test --uname shj --passwd "***" --base http://192.168.127.8:8090 --out D:\findany-out
+# 视源 SecretKey（target=intunehelper 时才需要）：追加 --secret-key <视源SecretKey>
+```
+- `shj-oa3-upload.exe` 也重新支持账号口令参数：`--uname U --passwd P`（别名 `--username/--password`），优先级 `--secret-key`（非空）> `--uname/--passwd` > 环境 `SHJ_UPLOAD_SECRET` > 环境 `SHJ_USERNAME+SHJ_PASSWORD`；环境变量方式仍保留。
+- 实测（mock 18096）：① 带配置（凭证空）+ `--dir/--uname/--passwd/--base/--out` → 真实 e-autotest 单文件 `success 1 accepted`；② **完全没有 findany.toml** 的目录下，`--auto --dir ... --uname shj --passwd ... --base ... --out ...` 一条命令 → `success 1 accepted`（不再要求先生成/编辑配置）；③ `--secret-key cli-intune-secret`（配置 `intune_secret_key=""`、target=intunehelper）→ stub 收到 `--secret-key cli-intune-secret` 成功；④ 直接 `shj-oa3-upload.exe upload --stdin --uname shj --passwd ...` → `accepted`。
+
+## 版本要点（v2.2.0-auto-type-ui-20261220-r9 凭证只走环境变量，不提供 --username/--password）
+
+业主口径：「不 通过cli --passwd --uname 这种方式」——账号口令不走命令行参数（进程列表不可见），只走环境变量；`findany --auto` 运行期读取环境变量（不写回 toml、不落盘）。
+- SHJ 命令行（`shj-oa3-upload.exe`）：**移除 `--username` / `--password` 参数**（传入报「未知参数」）；账号口令只读环境变量 `SHJ_USERNAME` / `SHJ_PASSWORD`；凭证优先级：
+  `--secret-key <用户:口令|shj_token>`（非空，findany 既有传递方式）> 环境 `SHJ_USERNAME+SHJ_PASSWORD` > 环境 `SHJ_UPLOAD_SECRET`；
+  `--secret-key ""`（findany 配置无凭证时传空串）或省略时不覆盖环境变量；环境 `SHJ_UPLOAD_SECRET` / `SHJ_BASE` / `SHJ_OA3_STATION` / `SHJ_OA3_PLAN_VERSION` / `SHJ_OA3_LOG_DIR` 继续生效。
+- findany `--auto`：配置文件可不存 SHJ 账号口令 / 视源 SecretKey；启动前设置环境变量即可（**环境变量优先于配置文件**，仅内存生效不落盘）：
+  - `SHJ_BASE`（或 `FINDANY_SHJ_BASE`）覆盖 `[shj] base_url`
+  - `SHJ_USERNAME` / `SHJ_PASSWORD`（或 `FINDANY_SHJ_USERNAME` / `FINDANY_SHJ_PASSWORD`）覆盖 `[shj]` 账号口令
+  - `SHJ_UPLOAD_SECRET`（或 `FINDANY_SHJ_SECRET_KEY`）作为 SHJ 凭证（token / 用户:口令）
+  - `INTUNE_SECRET_KEY`（或 `FINDANY_INTUNE_SECRET_KEY` / `INTUNEHELPER_SECRET_KEY`）作为视源客户服务器 SecretKey，仍经参数模板 `~secret_key~` 传给 `intunehelper_cli.exe`
+- findany SHJ 画像：配置无 `shj_secret_key` 且无 `[shj]` 账号口令时 `secret_key` 留空（不再传 `":"`），CLI 收到空 `--secret-key` 会回退它自己的环境变量凭证。
+- 模板注释（DEFAULT_TOML/justfile/打包 findany.toml）同步说明环境变量；`[shj] username/password`、`intune_secret_key`、`shj_secret_key` 均可留空不落盘。
+- 实测：① 配置无任何 SHJ 账号口令 + 环境 `SHJ_BASE/SHJ_USERNAME/SHJ_PASSWORD` → findany 登录一次成功、1/1 accepted；② 仅 `SHJ_UPLOAD_SECRET=shj:Work.123` → CLI 直接使用、1/1 accepted；③ 配置 `intune_secret_key=""` + `INTUNE_SECRET_KEY=env-intune-secret` → 视源 CLI 收到 `--secret-key env-intune-secret` 并成功。
+
+## 版本要点（v2.2.0-auto-type-ui-20261220-r7 生产批量回传默认配置）
+
+按业主「结合优化一版适合我们的」，把默认模板（`autoconfig.rs::DEFAULT_TOML` / `justfile` / 打包 `findany.toml`）调成面向「旧服务器历史日志 → SHJ 过站 + 原始日志上传」的批量生产配置：
+- `[filter]` `log_type="auto"`、`cache_capacity_rows=100000`（上限，大批量首选）、`batch_dirs=true`（按一级子目录分批）、`threads=8`；
+- `[run]` `work_mode="upload"`（打开即数据回传档）、`process_priority="below_normal"`（不抢生产资源）、`auto_close=false`；
+- `[upload]` `target="shj"`、`types=["auto"]`（固定自动识别全部 6 类）、`dry_run=false`（生产回传；首次试跑可临时改 true）、
+  `station_name=""`/`station_code=""`（留空=按判型自动工站、不上报工站码）、`lot_no=""`/`operator=""`（日志没有时用兜底）、
+  `intune_secret_key`/`shj_secret_key`/`cli_path`/`args` 保留但不填（仅视源目标用）；
+- `[shj]` `base_url="http://127.0.0.1:18081"`（按现场改成 SHJ 地址）、账号口令留空（界面登录一次、记住密码）、`remember_password=true`。
+- 未填 `root_dir`/账号前校验会拦住，不会误跑；未知判型（老 `*_PCBTest.log` 假数据、串口/工具 `.txt` 等）自动跳过不回传。
+- 说明：默认 `dry_run=false` 为正式回传；如先演练，改 `dry_run=true`（只组包不打网）。批量前 SHJ 侧需先跑 `prepare_findany_plans.cjs`（6 个方案版本）并预置 SN 批次档案/工站映射。
+
+## 版本要点（v2.2.0-auto-type-ui-20261219-r5 真实日志兼容）
+
+用真实 `F:\Desktop\验证\log_test`（8855 文件 / 8588 .log）验证后补齐：
+- **海格旧测试3（hg-autotest 3.0.9 logger 格式）**：`extract_heg3` 增强——文件名去前缀取 SN、前缀取工位任务、`hg-autotest-x.y.z` 取项目版本；`扩展扩展APP: [名称] PASS/FAIL` 行→`apps_json`；`@UUID/@BIOS_SN/@BOARD_SN/@板卡SN/@BIOS版本/@网络MAC` 继续解析；`mac_class` 支持 `LAN A/B/C`、`EtherCAT` 归有线；整体状态 `json_status` Pass/Fail。
+- **新增判型 `视源测试3`（DesktopFactoryAutoTestVer3.x 旧平台，参考 heg-search-log `_data.rs::FactoryAutoTestVer3`）**：`detect_log_type` 以 `DesktopFactoryAutoTestVer3.` 识别；`extract_factory_v3` 解析 `System SN`、wmic BIOS、getmac 网卡（有线/无线/蓝牙）、System UUID、尾部多行 JSON 汇总（`Barcode/AutoTestVersion/WorkerNo/WksNo/TestStartDate/TestEndDate`）与 `TestProject:名称 TestUpperValue:… results:…` 测试项 → `apps_json/json_status/duration_ms`；无批次字段（mo_lot_no 留空，用批次兜底）。旧的 `DesktopFactoryAutoTestVer5.8.0` `*_PCBTest.log`（假数据）与串口/工具 `.txt` 保持未知→跳过。
+- `KNOWN_TYPES` 扩为 6 类（+视源测试3）；CLI `plan_version_for("视源测试3") = FINDANY::视源测试3`；`prepare_findany_plans.cjs` 预置 6 个方案版本；专属 sheet 增加「视源测试3」。
+- 真实 log_test 实测（cache=100000，本地 17s→热缓存 1.5s 解析）：提取 8627，未知 8210（跳过），识别 417 = etest(OA3) 55 + etest 2 + e-autotest 15 + 海格旧测试3 35 + 视源测试3 310；mock SHJ 正式回传 415 已过站 + 2 条 OA3 缺 ProductKeyID/HardwareHash 失败，耗时 19.5s（mock 本地）。默认缓存 5000 时输出只有 5000 行（3627 被淘汰）——大批量仍须分批或调大缓存。
+
+## 版本要点（v2.2.0-auto-type-ui-20261219 验证包）
+
+> 在 v2.2.0 正式版 + 上一轮「自识别类型回传」工作区改动的基础上：回传目标可独立选择 × 视源客户服务器仅接收 OA3。
+
+### 回传界面（GUI）
+- 主界面左侧与「配置 → 数据回传/历史结果重传」共用同一个「回传目标 + 回传类型」组件，不再两份重复实现。
+- 回传目标两个复选框：`视源客户服务器` / `SHJ服务器`；可多选、可全不选。**取消全部目标保持未选**（`target=""`），不自动回落 SHJ；
+  下方黄色提示「请至少选择一个回传目标」，点开始由校验拦住。
+- 说明文案：`可多选：各目标按自身接收类型独立回传（视源仅接收 etest(OA3)）`。
+- 只勾视源：只显示视源块——固定只读「接收类型 etest(OA3)」+「视源客户服务器只接收 OA3 数据，其他判型不会发给视源」+ CLI 路径 / SecretKey / 参数模板；不显示 SHJ 类型下拉、工站、批次、操作员、凭证覆盖。
+- 只勾 SHJ：只显示 SHJ 块——SHJ 回传类型固定只读「自动识别（全部类型）」（只保留这一个选项，不再给手选单一判型）+ 工站名/工站码/批次兜底/操作员兜底/凭证覆盖。
+- 两个都勾：两块同时显示，各自配置互不串用；视源类型永远固定 etest(OA3)。
+- 历史结果重传：同样按目标显示——只勾 SHJ 时类型固定只读「自动识别（全部类型）」；只勾视源时固定只读 `etest(OA3)`。历史 xlsx 里各判型的行按目标独立路由（SHJ 接收全部已识别判型；视源只接收 OA3）。
+
+### 配置字段（`findany.toml` / SearchConfig）
+- 新增/独立：`intune_secret_key`（视源 SecretKey）、`shj_secret_key`（SHJ 凭证覆盖）；`cli_path` / `args` 只属于视源；
+  `types` / `station_name` / `station_code` / `lot_no` / `operator` 只属于 SHJ；`target` 可 `""` / `intunehelper` / `shj` / `intunehelper,shj`。
+- 旧字段 `secret_key` 迁移：新字段都空且旧值非空时——`target` 含视源 → `intune_secret_key`，否则 → `shj_secret_key`；运行时不再读旧字段，保存写空。
+- 校验：上传/重传目标为空 → `回传目标至少选一个（视源客户服务器 / SHJ服务器）`；正式回传选视源 → 必须有视源 SecretKey；
+  选 SHJ → 服务端 + 账号口令（或 `shj_secret_key`）；SHJ 回传类型固定 `["auto"]`（自动识别全部已识别判型，只保留这一个选项；旧配置里手选的单一判型加载时归一为 auto）；视源忽略 `types`。
+- SHJ 永远使用内置 `shj-oa3-upload.exe`（不读视源 `cli_path`）；`apply_shj_token` 只替换 SHJ 凭证。
+
+### 路由（engine 逐行按目标判断）
+- `uploader::target_accepts_type(target_key, detected_type, cfg_types)` 单一事实源：
+  视源 `intunehelper` 只接收 `etest(OA3)`；SHJ `auto` → 5 个已识别判型，否则只接收 `types` 显式判型；空 key 不接受。
+- 不再用 SHJ 的 `types` 一次性筛行后发给所有目标：每行对每个目标判断是否适用——适用目标才调用；
+  都不适用 → 该行 `upload_state=跳过`、错误/明细写 `不适用：…`（如 `不适用：视源客户服务器只接收 etest(OA3)`），
+  单独计 `upload_excluded`（不适用），不计失败/冲突/中断；`upload_targets` = 至少有一个适用目标的行数。
+- `upload_anomaly`：没有任何适用行（如仅视源且全是非 OA3）→ FAIL 且文案带原因；不适用台数本身不导致异常（有行成功即正常）。
+- 历史结果重传与 engine 共用同一路由规则：逐行判断适用目标（SHJ=全部已识别判型；视源=只接收 etest(OA3)）；都不适用 → 跳过 + `不适用：…`，不计失败；字段齐全就传（不看上次回传状态）。
+
+### 历史结果重传：大规模历史日志（如 100W 条旧日志）的批量上传通道
+- 定位：先由「解析 / 数据回传 dry-run」按批产出 `filter_result.xlsx`（每批一份），之后用「历史结果重传（Retry）」递归处理整个输出根下的所有 xlsx，不再重新扫描原始日志。
+- 内存：**逐个 xlsx 文件** `read_history` → 逐行回传 → 写回，单文件行数受导出上限约束（`EXCEL_MAX_ROWS=10000`，超过只出 CSV；默认行缓存 5000），内存只与单个文件有关，不会把 100W 行同时载入。
+- 断点续跑：`_resume_retry_done.txt` 每完成一个文件追加一行（O(1)），重启后跳过已完成文件、从下一个 xlsx 继续；中断在某个文件中间时该文件重跑（已入库记录靠 dedup_key 幂等）。
+- 结果可追溯：每行回传状态写回原 xlsx（写前备份），坏文件记 `_bad_files.txt`；`--auto`（`work_mode="retry"`）与 GUI「从历史结果重传」共用同一套 `retry_plan` / `retry_one`。
+- 全判型兼容（2026-12-19）：历史回传不再只处理 OA3 行——SHJ 目标按自动识别接收全部已识别判型（etest(OA3)/etest/e-autotest/海格旧测试2/3），视源只接收 etest(OA3)，逐行逐目标判断；`filter_result.xlsx`「明细」扩到 46 列，补上非 OA3 行也需要的 `操作员(worker_no)` / `JSON结果状态(json_status)` / `OA3Key(oa3_key)` / `OA3ID(oa3_id)`；旧产物（只记了 OA3 列的 xlsx）里的非 OA3 行若无 `apps_json`，重传读表时会按「摘要·扫描目录 + 相对路径」找回原始 `.log` 就地重提取补全空字段（不覆盖表里已有值；日志不在则保持原样照常传）。
+- 使用前提：旧日志需先按批（每批 ≤5000~10000 条，且按一级子目录拆批）产出 xlsx；SHJ 侧需先预置 5 个方案版本，并确认历史数据的 SN 档案/批次校验、重复过站（同 SN 同工站）与容量；长跑需关注 token 24h 过期。
 
 ## 版本要点（v2.2.0 正式版）
 

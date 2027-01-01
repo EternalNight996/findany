@@ -701,6 +701,7 @@ fn run_selftest(dir: &str) -> i32 {
             q.root_dir = ".".into();
             q.dry_run = false;
             q.secret_key.clear();
+            q.shj_secret_key.clear();
             q.shj_username.clear();
             q.shj_password.clear();
             let errs = q.validate();
@@ -718,7 +719,7 @@ fn run_selftest(dir: &str) -> i32 {
             let legacy_up = std::env::temp_dir().join("findany-selftest-up-target.toml");
             std::fs::write(&legacy_up, "[upload]\ntarget = \"bogus\"\n[run]\nwork_mode = \"upload\"\n").unwrap();
             let lc = core::logfilter::autoconfig::load_config(&legacy_up);
-            check("非法回传目标 → shj", lc.upload_target == "shj", &lc.upload_target);
+            check("非法回传目标 → 未选（不静默回落 shj）", lc.upload_target.is_empty(), &lc.upload_target);
             let _ = std::fs::remove_file(&legacy_up);
             // 多选回传目标：逗号分隔 → 每个目标一份画像；合并结果任一失败即失败
             let mut multi = back_up.clone();
@@ -776,13 +777,15 @@ fn run_selftest(dir: &str) -> i32 {
             // 数据回传要把原始 .log 一起传：SHJ 画像参数里必须带 --log-dir（engine 逐台填目录）
             let mut shj_cfg = back_up.clone();
             shj_cfg.upload_target = "shj".into();
-            // 默认配置：工站 OA3 / 工站码 SHJ001（清空才跟随日志 task_tag / 不上报工站码）
+            // 2026-12-19 自识别类型：默认类型=["auto"]，工站/工站码留空（OA3 判型由 CLI 固定 OA3；其它自动取 task_tag/文件名前缀）
             {
                 let dflt = core::config::SearchConfig::default();
                 check(
-                    "默认工站 OA3 / 工站码 SHJ001",
-                    dflt.upload_station_name == "OA3" && dflt.upload_station_code == "SHJ001",
-                    &format!("{} / {}", dflt.upload_station_name, dflt.upload_station_code),
+                    "默认回传类型 auto 且工站自动（留空）",
+                    dflt.types.iter().any(|t| t == "auto")
+                        && dflt.upload_station_name.is_empty()
+                        && dflt.upload_station_code.is_empty(),
+                    &format!("types={:?} station='{}' code='{}'", dflt.types, dflt.upload_station_name, dflt.upload_station_code),
                 );
             }
             shj_cfg.upload_station_name.clear();
@@ -842,7 +845,7 @@ fn run_selftest(dir: &str) -> i32 {
             // 「登录一次」只替换 SHJ 画像的凭证，不能把视源客户服务器的 SecretKey 覆盖掉
             let mut both = back_up.clone();
             both.upload_target = "intunehelper,shj".into();
-            both.secret_key = "intune-secret".into();
+            both.intune_secret_key = "intune-secret".into();
             let mut both_rcfg = core::auto_run::filter_cfg_from_cfg(&both, ".");
             core::auto_run::apply_shj_token(&mut both_rcfg, "shj_token_x");
             check(
@@ -850,11 +853,11 @@ fn run_selftest(dir: &str) -> i32 {
                 both_rcfg
                     .profiles
                     .iter()
-                    .any(|p| p.target_label == "SHJ服务器" && p.secret_key == "shj_token_x")
+                    .any(|p| p.target_key == "shj" && p.secret_key == "shj_token_x")
                     && both_rcfg
                         .profiles
                         .iter()
-                        .any(|p| p.target_label == "视源客户服务器" && p.secret_key == "intune-secret"),
+                        .any(|p| p.target_key == "intunehelper" && p.secret_key == "intune-secret"),
                 &format!(
                     "{:?}",
                     both_rcfg
@@ -871,11 +874,147 @@ fn run_selftest(dir: &str) -> i32 {
                     && !core::logfilter::engine::upload_ts_is_old(&chrono::Utc::now().to_rfc3339()),
                 "旧时间应判旧、当前时间应判新",
             );
+            // 2026-12-19 回传目标可独立选择 × 视源仅接收 OA3 × 两目标配置隔离
+            {
+                // 未选目标：列表空、校验拦，不静默回落 SHJ；保存回读仍为空
+                let mut none = shj_cfg.clone();
+                none.work_mode = "upload".into();
+                none.root_dir = ".".into();
+                none.upload_target = String::new();
+                none.dry_run = true;
+                check("未选回传目标 → 目标列表为空（不回落 shj）", none.upload_target_list().is_empty(), &none.upload_target);
+                let errs = none.validate();
+                check("未选回传目标 → 校验拦住", errs.iter().any(|e| e.contains("回传目标至少选一个")), &errs.join("；"));
+                let _ = core::logfilter::autoconfig::save_config(&tmp, &none);
+                let back_none = core::logfilter::autoconfig::load_config(&tmp);
+                check(
+                    "未选回传目标保存回读仍为空（不回落 shj）",
+                    back_none.upload_target.is_empty() && back_none.upload_target_list().is_empty(),
+                    &back_none.upload_target,
+                );
+                // 旧配置迁移：仅 SHJ → shj_secret_key；含视源 → intune_secret_key；旧字段清空
+                let cas = std::env::temp_dir().join("findany-selftest-secret-migrate.toml");
+                for (target, shj_expect, intune_expect) in [
+                    ("shj", "legacy-secret", ""),
+                    ("intunehelper", "", "legacy-secret"),
+                    ("intunehelper,shj", "", "legacy-secret"),
+                ] {
+                    std::fs::write(
+                        &cas,
+                        format!("[upload]\ntarget = \"{target}\"\nsecret_key = \"legacy-secret\"\n[run]\nwork_mode = \"upload\"\n"),
+                    )
+                    .unwrap();
+                    let c = core::logfilter::autoconfig::load_config(&cas);
+                    check(
+                        &format!("旧 secret_key 迁移({target})"),
+                        c.shj_secret_key == shj_expect && c.intune_secret_key == intune_expect && c.secret_key.is_empty(),
+                        &format!("shj={:?} intune={:?} legacy={:?}", c.shj_secret_key, c.intune_secret_key, c.secret_key),
+                    );
+                }
+                let _ = std::fs::remove_file(&cas);
+                // 两目标配置隔离：视源 CLI/args/SecretKey 只属于视源；SHJ 永远内置 CLI + 自己凭证
+                let mut iso = shj_cfg.clone();
+                iso.upload_target = "intunehelper,shj".into();
+                iso.cli_path = "X:/intune/intunehelper_cli.exe".into();
+                iso.args = "upload --custom ~payload~".into();
+                iso.intune_secret_key = "intune-secret".into();
+                iso.shj_secret_key = "shj-override".into();
+                iso.upload_lot = "LOT-SHJ".into();
+                iso.upload_operator = "OP-SHJ".into();
+                iso.upload_station_name = "OA3".into();
+                iso.upload_station_code = "SHJ001".into();
+                let ps2 = core::auto_run::build_upload_profiles(&iso, ".");
+                let pi = ps2.iter().find(|p| p.target_key == "intunehelper");
+                let psh = ps2.iter().find(|p| p.target_key == "shj");
+                check(
+                    "两目标配置隔离（视源用自己 CLI/args/SecretKey）",
+                    pi.map(|p| p.cli_path.ends_with("intunehelper_cli.exe") && p.args == iso.args && p.secret_key == "intune-secret").unwrap_or(false),
+                    &format!("{:?}", pi.map(|p| (p.cli_path.clone(), p.secret_key.clone(), p.args.clone()))),
+                );
+                check(
+                    "两目标配置隔离（SHJ 永远 shj-oa3-upload.exe + shj_secret_key，不受 cfg.cli_path/视源 SecretKey 影响）",
+                    psh.map(|p| p.cli_path.ends_with("shj-oa3-upload.exe") && p.secret_key == "shj-override" && p.target_label == "SHJ服务器" && p.extra_vars.iter().any(|(k, v)| k == "base_url" && !v.is_empty()))
+                        .unwrap_or(false),
+                    &format!("{:?}", psh.map(|p| (p.cli_path.clone(), p.secret_key.clone()))),
+                );
+                // SHJ 凭证覆盖留空 → 回退 [shj] 账号口令，不读视源 SecretKey
+                let mut iso2 = iso.clone();
+                iso2.shj_secret_key.clear();
+                iso2.shj_username = "u".into();
+                iso2.shj_password = "p".into();
+                let ps3 = core::auto_run::build_upload_profiles(&iso2, ".");
+                check(
+                    "SHJ 凭证覆盖留空回退账号口令（不读视源 SecretKey）",
+                    ps3.iter().any(|p| p.target_key == "shj" && p.secret_key == "u:p"),
+                    &format!("{:?}", ps3.iter().map(|p| (p.target_key.clone(), p.secret_key.clone())).collect::<Vec<_>>()),
+                );
+                // 配置里不存 SHJ 账号口令/凭证：画像 secret_key 留空（不传 ":"），让 CLI 回退它自己的环境变量凭证
+                let mut iso3 = iso.clone();
+                iso3.shj_secret_key.clear();
+                iso3.shj_username.clear();
+                iso3.shj_password.clear();
+                let ps4 = core::auto_run::build_upload_profiles(&iso3, ".");
+                check(
+                    "配置无 SHJ 凭证时画像 secret_key 留空（由 CLI 环境变量优先提供）",
+                    ps4.iter().any(|p| p.target_key == "shj" && p.secret_key.is_empty()),
+                    &format!("{:?}", ps4.iter().map(|p| (p.target_key.clone(), p.secret_key.clone())).collect::<Vec<_>>()),
+                );
+                // 校验：仅视源正式回传必须有视源 SecretKey（无需 SHJ 账号）；SHJ 回传类型合法性
+                let mut vi = shj_cfg.clone();
+                vi.work_mode = "upload".into();
+                vi.root_dir = ".".into();
+                vi.upload_target = "intunehelper".into();
+                vi.dry_run = false;
+                vi.intune_secret_key.clear();
+                let ei = vi.validate();
+                check(
+                    "仅视源正式回传缺 SecretKey 被拦（文案指明视源）",
+                    ei.iter().any(|e| e.contains("视源客户服务器的 SecretKey")),
+                    &ei.join("；"),
+                );
+                vi.intune_secret_key = "x".into();
+                let ei2 = vi.validate();
+                check("仅视源正式回传有 SecretKey 放行（无需 SHJ 账号）", ei2.is_empty(), &ei2.join("；"));
+                // SHJ 回传类型只保留一个：自动识别（全部类型）；旧配置里手选的单一判型加载时归一为 ["auto"]
+                let tv = std::env::temp_dir().join("findany-selftest-types-auto.toml");
+                std::fs::write(&tv, "[upload]\ntypes = [\"e-autotest\"]\n[run]\nwork_mode = \"upload\"\n").unwrap();
+                let tc = core::logfilter::autoconfig::load_config(&tv);
+                check(
+                    "SHJ 回传类型固定 auto（旧单一判型配置加载归一为 [\"auto\"]）",
+                    tc.types == vec!["auto".to_string()] && tc.validate().iter().all(|e| !e.contains("类型")),
+                    &format!("types={:?}", tc.types),
+                );
+                let _ = std::fs::remove_file(&tv);
+                // 仅视源且全是非 OA3：没有可回传数据 → 判异常且原因明确（不适用台数不导致异常）
+                {
+                    let mut ex = core::logfilter::engine::FilterSummary::default();
+                    ex.extracted = 1;
+                    ex.upload_excluded = 1;
+                    ex.upload_note = "当前目标与回传类型没有可回传的数据（不适用 1 台：不适用：视源客户服务器只接收 etest(OA3)）".into();
+                    let a = core::logfilter::engine::upload_anomaly(&ex, true, false);
+                    check(
+                        "仅视源全是非 OA3 → 判 FAIL 且原因明确（没有可回传的 OA3）",
+                        a.as_deref().map(|m| m.contains("不适用：视源客户服务器只接收 etest(OA3)")).unwrap_or(false),
+                        &format!("{a:?}"),
+                    );
+                    let mut ok_ex = ex.clone();
+                    ok_ex.upload_ok = 1;
+                    ok_ex.upload_targets = 1;
+                    check(
+                        "不适用台数不计失败（有可回传行成功即正常）",
+                        core::logfilter::engine::upload_anomaly(&ok_ex, true, false).is_none(),
+                        &format!("{:?}", core::logfilter::engine::upload_anomaly(&ok_ex, true, false)),
+                    );
+                }
+            }
         }
         // 工作模式（界面）：写进配置 -> 下次启动直接进这个模式。
         // retry 曾经漏在允许列表外（保存配置会报「工作模式不合法」），这里连校验一起锁住。
         cfg.work_mode = "retry".into();
         cfg.root_dir = ".".into();
+        // 重传也真回传：SHJ 目标需要账号口令（或 shj_secret_key）
+        cfg.shj_username = "u".into();
+        cfg.shj_password = "p".into();
         let _ = core::logfilter::autoconfig::save_config(&tmp, &cfg);
         let back_retry = core::logfilter::autoconfig::load_config(&tmp);
         check("工作模式往返一致(retry)", back_retry.work_mode == "retry", &back_retry.work_mode);
@@ -1040,7 +1179,22 @@ fn run_selftest(dir: &str) -> i32 {
             check("空口令被拦", !bad2.validate().is_empty(), "未拦住");
             let mut bad3 = q.clone();
             bad3.shj_base_url = "https://x".into();
-            check("https 地址被拦", !bad3.validate().is_empty(), "未拦住");
+            check("https 地址被接受", bad3.validate().is_empty(), &format!("{:?}", bad3.validate()));
+            let mut bad3b = q.clone();
+            bad3b.shj_base_url = "ftp://x".into();
+            check("非 http(s) 地址被拦", !bad3b.validate().is_empty(), "未拦住");
+            let olddom = core::logfilter::autoconfig::parse_config("[filter]\n[shj]\nbase_url = \"https://api.shj.com/shj\"\n");
+            check(
+                "旧 SHJ 域名自动迁移到 api.heg-shj.com（保留路径）",
+                olddom.shj_base_url == "https://api.heg-shj.com/shj",
+                &olddom.shj_base_url,
+            );
+            let newdom = core::config::SearchConfig::default();
+            check(
+                "默认 SHJ 地址为 https://api.heg-shj.com",
+                newdom.shj_base_url == "https://api.heg-shj.com",
+                &newdom.shj_base_url,
+            );
             let mut bad4 = q.clone();
             bad4.shj_data_type = "xml".into();
             check("非法数据类型被拦", !bad4.validate().is_empty(), "未拦住");
@@ -1617,7 +1771,7 @@ fn run_selftest(dir: &str) -> i32 {
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::create_dir_all(&dir);
         let xlsx = dir.join("filter_result.xlsx").to_string_lossy().to_string();
-        // 造 6 行：口径是「判型 OA3 + 数据完整就重传，不看上次状态」
+        // 造 6 行：口径是「只重传上次失败/未回传的行；已过站/已存在记录/成功等已上传行跳过」
         let mut rows: Vec<serde_json::Map<String, serde_json::Value>> = Vec::new();
         for (i, state) in ["成功", "失败", "", "冲突(人工)"].iter().enumerate() {
             let mut m = serde_json::Map::new();
@@ -1645,6 +1799,7 @@ fn run_selftest(dir: &str) -> i32 {
             put("detected_type", "e-autotest");
             put("upload_state", "");
             put("rel_path", "f4.log");
+            put("log_file", "f4.log");
             rows.push(m);
         }
         {
@@ -1677,6 +1832,9 @@ fn run_selftest(dir: &str) -> i32 {
         let summary_text: Vec<(&str, String)> = vec![("扫描目录", dir.to_string_lossy().to_string())];
         // 摘要里「扫描目录」+ 明细 rel_path 要能找回原始 .log（重传时 --log-dir 用）
         let _ = std::fs::write(dir.join("f0.log"), b"dummy log");
+        // 旧产物兼容：非 OA3 行（e-autotest）表里没有 apps_json/json_status 等列，原始日志还在时应就地从日志补全
+        let ea_log = ": e-autotest\nR<{\"status\":true,\"opts\":{\"lot_sn_code\":\"SN-E\",\"mo_lot_no\":\"LOT-E\",\"task_tag\":\"FFT\"},\"data\":[{\"app_tag\":\"HDMI\",\"state\":\"Pass\"}]}>R\n";
+        let _ = std::fs::write(dir.join("f4.log"), ea_log.as_bytes());
         let exported = core::logfilter::report::export_filter_excel(&xlsx, &rows, &summary_text).is_ok();
         check("历史重传：造出 xlsx", exported && std::path::Path::new(&xlsx).is_file(), &xlsx);
 
@@ -1723,21 +1881,54 @@ fn run_selftest(dir: &str) -> i32 {
                 item_row.get("log_dir").and_then(|v| v.as_str()).map(|s| s == dir.to_string_lossy()).unwrap_or(false),
                 &format!("{:?}", item_row.get("log_dir")),
             );
+            // 旧 xlsx 的非 OA3 行（SN-E）没有 apps_json 列 → 用同目录原始日志 f4.log 补出通用字段
+            let ea_row = sheet
+                .as_ref()
+                .and_then(|s| s.rows.iter().find(|r| r.fields.get("sn").and_then(|v| v.as_str()) == Some("SN-E")))
+                .map(|r| r.fields.clone())
+                .unwrap_or_default();
+            let ea_apps = ea_row.get("apps_json").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            check(
+                "历史重传兼容旧 xlsx：非 OA3 行从原始日志补全 apps_json/json_status/批次",
+                ea_apps.contains("HDMI")
+                    && ea_row.get("json_status").and_then(|v| v.as_str()) == Some("Pass")
+                    && ea_row.get("mo_lot_no").and_then(|v| v.as_str()) == Some("LOT-E"),
+                &format!("apps={} json_status={:?} lot={:?}", &ea_apps[..ea_apps.len().min(80)], ea_row.get("json_status"), ea_row.get("mo_lot_no")),
+            );
         }
+        let shj_prof = core::logfilter::uploader::UploadProfile {
+            target_key: "shj".into(),
+            target_label: "SHJ服务器".into(),
+            ..Default::default()
+        };
         let (targets, skipped) = sheet
             .as_ref()
-            .map(|s| retry::retry_targets(&core::logfilter::uploader::UploadProfile::default(), s))
+            .map(|s| retry::retry_targets(&shj_prof, s))
             .unwrap_or_default();
         check(
-            "历史重传：字段齐全就传（判型 e-autotest 也算）= 5 台",
-            targets.len() == 5,
+            "历史重传：只重传失败/未回传 = 4 台（含 e-autotest，不再限定 OA3）",
+            targets.len() == 4,
             &format!("targets={targets:?}"),
         );
         check(
-            "历史重传：只有缺字段的 1 条跳过",
-            skipped.len() == 1,
+            "历史重传：跳过已上传的 1 条 + 缺字段的 1 条",
+            skipped.len() == 2 && skipped.iter().any(|(_, w)| w.contains("缺字段")) && skipped.iter().any(|(_, w)| w.contains("上次已上传")),
             &format!("skipped={:?}", skipped.iter().map(|(r, w)| (*r, w.clone())).collect::<Vec<_>>()),
         );
+        // 仅视源：只有 OA3 行可传（e-autotest 行「不适用」，未选择目标也不回落）
+        {
+            let intune_prof = core::logfilter::uploader::UploadProfile {
+                target_key: "intunehelper".into(),
+                target_label: "视源客户服务器".into(),
+                ..Default::default()
+            };
+            let (ready_i, skipped_i) = sheet.as_ref().map(|s| retry::retry_targets(&intune_prof, s)).unwrap_or_default();
+            check(
+                "历史重传：仅视源只传 OA3 待上传行（3 台），e-autotest 行不适用",
+                ready_i.len() == 3 && skipped_i.iter().any(|(_, w)| w.contains("视源客户服务器只接收 etest(OA3)")),
+                &format!("ready={ready_i:?} skipped={:?}", skipped_i.iter().map(|(r, w)| (*r, w.clone())).collect::<Vec<_>>()),
+            );
+        }
 
         if let Some(sh) = sheet.as_ref() {
             let profile = core::logfilter::uploader::UploadProfile::default();
@@ -1752,14 +1943,14 @@ fn run_selftest(dir: &str) -> i32 {
                 &bak,
             );
             check("历史重传：写回了单元格", cells > 0, &format!("cells={cells}"));
-            // 再读回：被重传的 4 行变 dry-run（**含上次显示"成功"和"冲突(人工)"的那两行**）
+            // 再读回：被重传的 4 行变 dry-run（成功行不再重传，失败/未回传/冲突行继续上传）
             let states: Vec<String> = retry::read_history(&xlsx)
                 .map(|s| s.rows.iter().map(retry::prev_state).collect())
                 .unwrap_or_default();
             let dry_n = states.iter().filter(|s| s.as_str() == "dry-run").count();
             check(
-                "历史重传：成功/冲突/其它判型但字段齐的行都被重新回传",
-                dry_n == 5,
+                "历史重传：失败/未回传/冲突行被重新回传（4 行），成功行跳过",
+                dry_n == 4,
                 &format!("dry-run={dry_n} states={states:?}"),
             );
         }
@@ -1955,7 +2146,11 @@ fn run_selftest(dir: &str) -> i32 {
             );
         }
         let (tx, rx) = std::sync::mpsc::sync_channel(32);
-        let profile = core::logfilter::uploader::UploadProfile::default();
+        let profile = core::logfilter::uploader::UploadProfile {
+            target_key: "shj".into(),
+            target_label: "SHJ服务器".into(),
+            ..Default::default()
+        };
         let h = retry::spawn_retry(
             src.to_string_lossy().to_string(),
             out.to_string_lossy().to_string(),
@@ -2008,13 +2203,28 @@ fn run_selftest(dir: &str) -> i32 {
             c.cli_path = String::new();
             let fc = core::auto_run::filter_cfg_from_cfg(&c, &cdir.to_string_lossy());
             check(
-                "回传程序留空按程序目录兜底",
-                fc.profile.cli_path == fake.to_string_lossy(),
+                "SHJ 回传程序留空按程序目录兜底（shj-oa3-upload.exe）",
+                fc.profile.target_key == "shj" && fc.profile.cli_path == fake.to_string_lossy(),
                 &fc.profile.cli_path,
             );
-            c.cli_path = fake.to_string_lossy().to_string();
+            // 视源专属的 cli_path 填了视源 CLI，也不能影响 SHJ 永远用 shj-oa3-upload.exe
+            let intune_stub = cdir.join("intunehelper_cli.exe");
+            std::fs::write(&intune_stub, b"stub").unwrap();
+            c.cli_path = intune_stub.to_string_lossy().to_string();
             let fc2 = core::auto_run::filter_cfg_from_cfg(&c, &cdir.to_string_lossy());
-            check("回传程序显式路径优先", fc2.profile.cli_path == fake.to_string_lossy(), &fc2.profile.cli_path);
+            check(
+                "视源 CLI 路径不影响 SHJ（SHJ 不被 cfg.cli_path 污染）",
+                fc2.profile.cli_path == fake.to_string_lossy(),
+                &fc2.profile.cli_path,
+            );
+            let mut ci = c.clone();
+            ci.upload_target = "intunehelper".into();
+            let fci = core::auto_run::filter_cfg_from_cfg(&ci, &cdir.to_string_lossy());
+            check(
+                "视源回传程序显式路径优先",
+                fci.profile.target_key == "intunehelper" && fci.profile.cli_path == intune_stub.to_string_lossy(),
+                &fci.profile.cli_path,
+            );
             // cargo run 的开发布局：程序目录是 <仓库>/target/debug，要能向上找到 doc/shj-oa3-upload
             let dev = cdir.join("dev");
             let deep = dev.join("target").join("debug");
@@ -2082,7 +2292,9 @@ fn run_selftest(dir: &str) -> i32 {
 fn main() -> eframe::Result<()> {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     // CLI 模式一律不弹窗（无人值守不能被模态框卡住）；GUI 模式带弹窗
-    let cli_mode = argv.first().map(|s| s.starts_with("--")).unwrap_or(false);
+    // `--gui`：带界面执行（可与 --auto 及所有运行期覆盖参数同用；此时走 GUI 模式不弹无窗口分支）
+    let gui_flag = argv.iter().any(|a| a == "--gui");
+    let cli_mode = argv.first().map(|s| s.starts_with("--")).unwrap_or(false) && !gui_flag;
     // 打包版是 GUI 子系统：命令行模式先挂父控制台，输出才不是黑洞（--auto/--selftest/--qa…）。
     // GUI 模式**不能**挂：挂上之后 hide_console_if_gui 会把父进程的控制台窗口（用户的 cmd）一起藏掉。
     if cli_mode {
@@ -2122,7 +2334,7 @@ fn main() -> eframe::Result<()> {
             let code = run_selftest(argv.get(1).map(|s| s.as_str()).unwrap_or("."));
             std::process::exit(code);
         }
-        Some("--auto") => {
+        Some("--auto") if !gui_flag => {
             let cli = core::logfilter::autoconfig::parse_args(&argv[1..]);
             let app_dir = core::app_dir::app_dir();
             let code = core::auto_run::run_headless(&cli, &app_dir.to_string_lossy());
@@ -2142,6 +2354,18 @@ fn main() -> eframe::Result<()> {
         core::app_dir::log_line("findany-run.log", "info", &format!("首次运行，已生成配置模板：{}", path.display()));
     }
     let mut cfg = core::logfilter::autoconfig::load_config(&path);
+    // --gui 运行时覆盖（与 --auto 同一套优先级：CLI 参数 > 环境变量 > findany.toml；仅内存不写回）
+    if cli.gui || cli.has_runtime_overrides() {
+        core::auto_run::apply_env_overrides(&mut cfg);
+        core::auto_run::apply_cli_overrides(&mut cfg, &cli);
+        let proc_s = proc_dir.to_string_lossy().to_string();
+        if !cfg.root_dir.trim().is_empty() {
+            cfg.root_dir = core::auto_run::resolve_user_path(&proc_s, cfg.root_dir.trim());
+        }
+        if !cfg.out_dir.trim().is_empty() {
+            cfg.out_dir = core::auto_run::resolve_user_path(&proc_s, cfg.out_dir.trim());
+        }
+    }
     cfg.resolve_out_dir(&proc_dir);
     // 资源控制：进程优先级（服务器上别抢生产任务）
     apply_process_priority(&cfg.process_priority);
@@ -2152,7 +2376,7 @@ fn main() -> eframe::Result<()> {
             cfg.work_mode = "parse".into();
         }
     }
-    let auto_mode = cfg.auto_start || !cli.config.is_empty();
+    let auto_mode = cfg.auto_start || !cli.config.is_empty() || cli.gui;
     core::app_dir::log_line(
         "findany-gui.log",
         "info",

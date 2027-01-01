@@ -130,6 +130,8 @@ pub struct FilterSummary {
     pub upload_fail: usize,
     pub upload_dry: usize,
     pub upload_skip: usize,
+    /// 回传排除（不适用）：判型不在所选目标可接收范围（如视源只接收 etest(OA3)）；不计失败/冲突/中断
+    pub upload_excluded: usize,
     /// 定向类型（filter.types）匹配到的候选台数：为 0 说明"定向一台都没找到"
     pub upload_targets: usize,
     /// 没回传的原因（例如回传 CLI 未配置），用于拦截消息说清为什么
@@ -413,6 +415,7 @@ pub struct FilterHandle {
     pub upload_conflict: AtomicUsize,
     pub upload_fail: AtomicUsize,
     pub upload_dry: AtomicUsize,
+    pub upload_excluded: AtomicUsize,
     pub cancel: AtomicBool,
     /// 扫描模式：命中 / 未命中
     pub hit_n: AtomicUsize,
@@ -439,6 +442,7 @@ impl Default for FilterHandle {
             upload_conflict: AtomicUsize::new(0),
             upload_fail: AtomicUsize::new(0),
             upload_dry: AtomicUsize::new(0),
+            upload_excluded: AtomicUsize::new(0),
             cancel: AtomicBool::new(false),
             hit_n: AtomicUsize::new(0),
             miss_n: AtomicUsize::new(0),
@@ -840,11 +844,15 @@ pub fn run_filter_one(
     // ---------- 回传（SOP：逐台串行，一次一台） ----------
     if cfg.upload_enabled && !cancel.load(Ordering::SeqCst) {
         // 多选目标：每个目标一份画像，同一台依次发给每个目标（同步回传）
-        let all_profiles: Vec<UploadProfile> = if cfg.profiles.is_empty() {
+        let all_profiles: Vec<UploadProfile> = if !cfg.profiles.is_empty() {
+            cfg.profiles.clone()
+        } else if !cfg.profile.target_key.is_empty() || !cfg.profile.target_label.is_empty() {
+            // 兼容只设 profile 的调用方；未选目标（key/label 都空）不静默回落 SHJ
             vec![cfg.profile.clone()]
         } else {
-            cfg.profiles.clone()
+            Vec::new()
         };
+        let no_targets = all_profiles.is_empty();
         let mut usable: Vec<UploadProfile> = Vec::new();
         for p in all_profiles {
             let label = if p.target_label.is_empty() { "回传目标".to_string() } else { p.target_label.clone() };
@@ -867,46 +875,95 @@ pub fn run_filter_one(
             }
         }
         if usable.is_empty() {
-            s.upload_note = "回传程序不存在（没有可用目标）".into();
+            s.upload_note = if no_targets {
+                "未选择回传目标（视源客户服务器 / SHJ服务器 至少选一个）".into()
+            } else {
+                "回传程序不存在（没有可用目标）".into()
+            };
             log(
                 "err",
-                "回传已启用但没有可用的回传程序：把 intunehelper_cli.exe / shj-oa3-upload.exe 放到程序目录（与 findany.exe 同级）后重试",
+                if no_targets {
+                    "回传已启用但没有选择回传目标：请勾选 视源客户服务器 / SHJ服务器 后重试"
+                } else {
+                    "回传已启用但没有可用的回传程序：把 intunehelper_cli.exe / shj-oa3-upload.exe 放到程序目录（与 findany.exe 同级）后重试"
+                },
             );
         } else {
             log(
                 "info",
                 &format!(
-                    "回传目标：{}{}  回传类型：{}",
+                    "回传目标：{}{}  SHJ 回传类型：{}（视源固定只接收 etest(OA3)）",
                     usable.iter().map(|p| p.target_label.clone()).collect::<Vec<_>>().join(" + "),
                     if cfg.dry_run { "  [dry-run]" } else { "" },
                     cfg.upload_types.join(",")
                 ),
             );
-            let targets: Vec<usize> = items
-                .iter()
-                .enumerate()
-                .filter(|(_, it)| {
-                    if it.get("extract_ok").and_then(|v| v.as_bool()) != Some(true) {
-                        return false;
+            // 逐行按目标判断是否适用（types 只属于 SHJ；视源固定只接收 etest(OA3)）：
+            // 不再用 SHJ 的 upload_types 一次性筛行后发给所有目标。
+            use crate::core::logfilter::uploader::{target_accepts_type, KNOWN_TYPES};
+            let mut targets: Vec<usize> = Vec::new();
+            let mut first_excluded = String::new();
+            let mut excluded_rows: Vec<(usize, String)> = Vec::new();
+            for (i, it) in items.iter().enumerate() {
+                if it.get("extract_ok").and_then(|v| v.as_bool()) != Some(true) {
+                    continue;
+                }
+                // Bug-2B：回传的目标行必须**真含 OA3**（has_oa3=True）；假 OA3 不进回传队列。
+                let dt = sval(it.get("detected_type"));
+                if !KNOWN_TYPES.contains(&dt.as_str()) {
+                    continue; // 未知/空判型不参与回传（保持原口径）
+                }
+                if dt == LogType::EtestOa3.as_str() && sval(it.get("has_oa3")) != "True" {
+                    continue;
+                }
+                let eligible_n = usable.iter().filter(|p| target_accepts_type(&p.target_key, &dt, &cfg.upload_types)).count();
+                if eligible_n == 0 {
+                    // 不适用：不调用任何 CLI、不计失败/冲突/中断；状态=跳过 + 原因，单独计入 upload_excluded。
+                    let mut reasons: Vec<String> = Vec::new();
+                    for p in &usable {
+                        if p.target_key == "intunehelper" {
+                            reasons.push("视源客户服务器只接收 etest(OA3)".to_string());
+                        } else {
+                            reasons.push(format!("SHJ 当前回传类型（{}）未包含 {}", cfg.upload_types.join(","), dt));
+                        }
                     }
-                    // Bug-2B：回传 targets 必须**真含 OA3**（has_oa3=True）。
-                    // Bug-2A 已经把「强制 OA3 但正文不含 OA3 锚点」的台 detected_type 改回 detect 真值，
-                    // 这里再加 has_oa3 守卫：哪怕将来 detect 路径有漏网，targets 也不会把假 OA3 送进回传队列。
-                    let dt = sval(it.get("detected_type"));
-                    if dt == LogType::EtestOa3.as_str() && sval(it.get("has_oa3")) != "True" {
-                        return false;
+                    let reason = format!("不适用：{}", reasons.join("；"));
+                    if first_excluded.is_empty() {
+                        first_excluded = reason.clone();
                     }
-                    cfg.upload_types.contains(&dt)
-                })
-                .map(|(i, _)| i)
-                .collect();
+                    excluded_rows.push((i, reason));
+                    continue;
+                }
+                targets.push(i);
+            }
+            // 不适用行统一落状态（单独循环，避免边遍历边改 items 的借用冲突）
+            for (i, reason) in excluded_rows {
+                let it = &mut items[i];
+                it.insert("upload_state".into(), Value::String("跳过".into()));
+                it.insert("upload_error".into(), Value::String(reason.clone()));
+                it.insert("upload_detail".into(), Value::String(reason));
+                s.upload_excluded += 1;
+                handle.upload_excluded.fetch_add(1, Ordering::Relaxed);
+                send(FilterEvent::Row(Box::new(items[i].clone())));
+            }
             let total = targets.len();
             s.upload_targets = total;
+            if total == 0 && s.upload_excluded > 0 && s.upload_note.is_empty() {
+                s.upload_note = format!(
+                    "当前目标与回传类型没有可回传的数据（不适用 {} 台：{}）",
+                    s.upload_excluded, first_excluded.trim_start_matches("不适用：")
+                );
+            }
             for (n, idx) in targets.iter().enumerate() {
                 if cancel.load(Ordering::SeqCst) {
                     break;
                 }
                 let mut fields = items[*idx].get("fields").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+                // 自识别类型：判型放在 item 顶层，payload 组包前补进 fields（CLI 按它路由记录结构/方案版本/工站）
+                let dt_item = sval(items[*idx].get("detected_type"));
+                if !dt_item.is_empty() {
+                    fields.insert("detected_type".into(), Value::String(dt_item));
+                }
                 // 原始 .log 随记录一起上传：payload.log_file = 文件名，--log-dir = 该文件所在目录
                 let abs = sval(items[*idx].get("abs_path"));
                 if !abs.is_empty() {
@@ -923,7 +980,12 @@ pub fn run_filter_one(
                 // 否则 1万回传 + 默认 60s 超时 = 卡住几分钟。
                 // 多个目标依次发同一台：任一失败即整体失败，错误里带目标名
                 let mut parts: Vec<(String, crate::core::logfilter::uploader::UploadResult)> = Vec::new();
-                for p in &usable {
+                let dt_row = sval(items[*idx].get("detected_type"));
+                let eligible: Vec<&UploadProfile> = usable
+                    .iter()
+                    .filter(|p| target_accepts_type(&p.target_key, &dt_row, &cfg.upload_types))
+                    .collect();
+                for p in eligible {
                     let r = run_upload(p, &fields, cfg.dry_run, &|lvl, msg| log(lvl, msg), Some(cancel));
                     parts.push((p.target_label.clone(), r));
                     if cancel.load(Ordering::SeqCst) {
@@ -1100,11 +1162,12 @@ pub fn run_filter_one(
         );
     } else {
         let tail = if s.upload_dry > 0 { format!(" / dry-run {}", s.upload_dry) } else { String::new() };
+        let excl = if s.upload_excluded > 0 { format!("，不适用 {}", s.upload_excluded) } else { String::new() };
         log(
             "ok",
             &format!(
-                "筛选完成：提取 {}/{}，未知 {}，跳过 {}，回传 成功 {} / 冲突 {} / 失败 {}{}，耗时 {}s",
-                s.extracted, s.total, s.unknown, s.skipped, s.upload_ok, s.upload_conflict, s.upload_fail, tail, s.elapsed
+                "筛选完成：提取 {}/{}，未知 {}，跳过 {}，回传 成功 {} / 冲突 {} / 失败 {}{}{}，耗时 {}s",
+                s.extracted, s.total, s.unknown, s.skipped, s.upload_ok, s.upload_conflict, s.upload_fail, tail, excl, s.elapsed
             ),
         );
     }
@@ -1174,6 +1237,7 @@ pub fn run_filter_shared(
                 agg.upload_fail += s_i.upload_fail;
                 agg.upload_dry += s_i.upload_dry;
                 agg.upload_skip += s_i.upload_skip;
+                agg.upload_excluded += s_i.upload_excluded;
                 agg.upload_targets += s_i.upload_targets;
                 agg.elapsed += s_i.elapsed;
                 if agg.batch_dir.is_empty() {
@@ -1401,7 +1465,7 @@ pub fn upload_anomaly(summary: &FilterSummary, upload_enabled: bool, dry_run: bo
     if ran == 0 && summary.upload_targets == 0 {
         let why = if summary.upload_note.is_empty() { "" } else { summary.upload_note.as_str() };
         return Some(if why.is_empty() {
-            format!("回传已开启但一台都没回传：定向类型在这些日志里一台都没匹配到（提取 {} 台）", summary.extracted)
+            format!("回传已开启但一台都没回传：当前目标与回传类型在这些日志里没有可回传的数据（提取 {} 台）", summary.extracted)
         } else {
             format!("回传已开启但一台都没回传：{why}")
         });
@@ -1463,9 +1527,17 @@ pub fn filter_verdict(summary: &FilterSummary, upload_enabled: bool, dry_run: bo
     }
     let up = if upload_enabled {
         if dry_run {
-            format!("，回传 dry-run {}", summary.upload_dry)
+            if summary.upload_excluded > 0 {
+                format!("，回传 dry-run {}，不适用 {}", summary.upload_dry, summary.upload_excluded)
+            } else {
+                format!("，回传 dry-run {}", summary.upload_dry)
+            }
         } else {
-            format!("，回传 成功 {}/冲突 {}/失败 {}", summary.upload_ok, summary.upload_conflict, summary.upload_fail)
+            if summary.upload_excluded > 0 {
+                format!("，回传 成功 {}/冲突 {}/失败 {}，不适用 {}", summary.upload_ok, summary.upload_conflict, summary.upload_fail, summary.upload_excluded)
+            } else {
+                format!("，回传 成功 {}/冲突 {}/失败 {}", summary.upload_ok, summary.upload_conflict, summary.upload_fail)
+            }
         }
     } else {
         String::new()

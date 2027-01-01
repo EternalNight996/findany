@@ -6,8 +6,7 @@
 //!   - `GET  /api/client/sn-results?sn=&limit=`  按 SN 取测试结果；`found=false` = 没测过（不是错误）
 //!
 //! 设计口径：
-//!   - **零第三方依赖**：HTTP 用 `std::net`（`findany` 是双击即用的绿色包，不能为了一个查询
-//!     塞进 reqwest + rustls 那 80 个 crate / 几 MB 二进制）。只支持 `http://`，`https://` 明确报错。
+//!   - 轻量网络：HTTP 用 `std::net`，HTTPS 用系统 TLS（Windows SChannel，自动信任系统/企业根证书，如新域名 https://api.heg-shj.com）。
 //!   - **账号类型自动回退**：两类账号互斥（用错登录入口服务端回 400 并给出应换的接口），
 //!     本模块按错误文案自动换一次入口 —— 现场只填「账号 + 口令」，不用先判断账号类型。
 //!   - **离线不拦产线**：查询失败按行记 `查询失败` + 原因，是否判 FAIL 由 `offline_ok` 决定。
@@ -124,17 +123,15 @@ impl Resp {
     }
 }
 
-/// 把 `http://host:port/base` 拆成 (host, port, base_path)
+/// 把 `http://或https://host[:port]/base` 拆成 (host, port, base_path)
 fn split_base(base: &str) -> Result<(String, u16, String)> {
     let b = base.trim().trim_end_matches('/');
-    let rest = match b.strip_prefix("http://") {
-        Some(r) => r,
-        None if b.starts_with("https://") => {
-            return Err(SnError::Url(
-                "只支持 http://（厂内局域网直连服务端）。https 请经反向代理转 http 后填写代理地址".into(),
-            ))
-        }
-        None => return Err(SnError::Url(format!("地址必须以 http:// 开头：{base}"))),
+    let (rest, default_port) = match b.strip_prefix("http://") {
+        Some(r) => (r, 80u16),
+        None => match b.strip_prefix("https://") {
+            Some(r) => (r, 443u16),
+            None => return Err(SnError::Url(format!("地址必须以 http:// 或 https:// 开头：{base}"))),
+        },
     };
     let (authority, path) = match rest.find('/') {
         Some(i) => (&rest[..i], rest[i..].to_string()),
@@ -145,7 +142,7 @@ fn split_base(base: &str) -> Result<(String, u16, String)> {
             h.to_string(),
             p.parse::<u16>().map_err(|_| SnError::Url(format!("端口不合法：{p}")))?,
         ),
-        None => (authority.to_string(), 80),
+        None => (authority.to_string(), default_port),
     };
     if host.is_empty() {
         return Err(SnError::Url(format!("主机名为空：{base}")));
@@ -165,6 +162,82 @@ pub fn encode_component(s: &str) -> String {
     out
 }
 
+#[cfg(windows)]
+type TlsStreamKind = schannel::tls_stream::TlsStream<TcpStream>;
+// 非 Windows 暂不启用 HTTPS（占位类型保证可编译；connect_stream 会明确报错）
+#[cfg(not(windows))]
+type TlsStreamKind = TcpStream;
+
+enum Conn {
+    Plain(TcpStream),
+    Tls(Box<TlsStreamKind>),
+}
+
+impl Read for Conn {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Conn::Plain(s) => s.read(buf),
+            Conn::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for Conn {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Conn::Plain(s) => s.write(buf),
+            Conn::Tls(s) => s.write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Conn::Plain(s) => s.flush(),
+            Conn::Tls(s) => s.flush(),
+        }
+    }
+}
+
+/// 建立 TCP / TLS 连接：HTTPS 在 Windows 走系统 SChannel（自动信任 Windows 证书存储里的根证书/企业 CA，如 SHJ Local Dev Root CA）
+fn connect_stream(host: &str, port: u16, use_tls: bool, timeout: Duration) -> Result<Conn> {
+    let addr = format!("{host}:{port}");
+    let sock = addr
+        .to_socket_addrs()
+        .map_err(|e| SnError::Io(format!("解析 {addr} 失败：{e}")))?
+        .next()
+        .ok_or_else(|| SnError::Io(format!("{addr} 没有可用地址")))?;
+    let tcp = TcpStream::connect_timeout(&sock, timeout).map_err(|e| SnError::Io(format!("连接 {addr} 失败：{e}")))?;
+    tcp.set_read_timeout(Some(timeout)).ok();
+    tcp.set_write_timeout(Some(timeout)).ok();
+    let _ = tcp.set_nodelay(true);
+    if !use_tls {
+        return Ok(Conn::Plain(tcp));
+    }
+    #[cfg(windows)]
+    {
+        use schannel::schannel_cred::{Direction, SchannelCred};
+        let cred = SchannelCred::builder()
+            .acquire(Direction::Outbound)
+            .map_err(|e| SnError::Io(format!("初始化 TLS 凭证失败：{e}")))?;
+        let mut builder = schannel::tls_stream::Builder::new();
+        builder.domain(host);
+        // 2026-12-28 按要求：SHJ 生产网关使用自签/私有根证书，对 heg-shj.com 域名跳过证书校验
+        let lower = host.to_ascii_lowercase();
+        if lower == "heg-shj.com" || lower.ends_with(".heg-shj.com") {
+            builder.accept_invalid_hostnames(true);
+            builder.verify_callback(|_| Ok(()));
+        }
+        let stream = builder
+            .connect(cred, tcp)
+            .map_err(|e| SnError::Io(format!("TLS 握手失败（{host}）：{e}")))?;
+        return Ok(Conn::Tls(Box::new(stream)));
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = tcp;
+        Err(SnError::Io("当前平台暂不支持 HTTPS，请用 http:// 地址或 Windows 版".into()))
+    }
+}
+
 fn request(
     base: &str,
     method: &str,
@@ -173,26 +246,22 @@ fn request(
     json_body: Option<&str>,
     timeout: Duration,
 ) -> Result<Resp> {
+    let b = base.trim().trim_end_matches('/');
+    if !(b.starts_with("http://") || b.starts_with("https://")) {
+        return Err(SnError::Url(format!("地址必须以 http:// 或 https:// 开头：{base}")));
+    }
+    let use_tls = b.starts_with("https://");
     let (host, port, base_path) = split_base(base)?;
     let path = format!("{base_path}{path_and_query}");
     let addr = format!("{host}:{port}");
-    let sock = addr
-        .to_socket_addrs()
-        .map_err(|e| SnError::Io(format!("解析 {addr} 失败：{e}")))?
-        .next()
-        .ok_or_else(|| SnError::Io(format!("{addr} 没有可用地址")))?;
-    let mut stream =
-        TcpStream::connect_timeout(&sock, timeout).map_err(|e| SnError::Io(format!("连接 {addr} 失败：{e}")))?;
-    stream.set_read_timeout(Some(timeout)).ok();
-    stream.set_write_timeout(Some(timeout)).ok();
-    let _ = stream.set_nodelay(true);
+    let mut stream = connect_stream(&host, port, use_tls, timeout)?;
 
     let mut req = String::with_capacity(256);
     req.push_str(&format!("{method} {path} HTTP/1.1\r\n"));
     req.push_str(&format!("Host: {addr}\r\n"));
     req.push_str("Accept: application/json\r\n");
     req.push_str("Connection: close\r\n");
-    req.push_str("User-Agent: findany-snquery/1.0\r\n");
+    req.push_str("User-Agent: findany-snquery/1.1\r\n");
     if let Some(t) = token {
         req.push_str(&format!("Authorization: Bearer {t}\r\n"));
     }
@@ -262,6 +331,106 @@ fn request(
         }
     };
     Ok(Resp { status, body })
+}
+
+/// GET 二进制下载（带进度）：返回响应体字节；用于观星台客户端更新包下载。
+fn download_get<F: FnMut(u64, Option<u64>)>(full: &str, token: Option<&str>, timeout: Duration, mut on_progress: F) -> Result<Vec<u8>> {
+    let (use_tls, rest) = if let Some(r) = full.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = full.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err(SnError::Url(format!("下载地址不合法：{full}")));
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h.to_string(), p.parse::<u16>().map_err(|_| SnError::Url(format!("端口不合法：{p}")))?),
+        None => (authority.to_string(), if use_tls { 443 } else { 80 }),
+    };
+    if host.is_empty() {
+        return Err(SnError::Url(format!("下载地址缺少主机名：{full}")));
+    }
+    let addr = format!("{host}:{port}");
+    let mut stream = connect_stream(&host, port, use_tls, timeout)?;
+    let mut req = String::with_capacity(320);
+    req.push_str(&format!("GET {path} HTTP/1.1\r\n"));
+    req.push_str(&format!("Host: {addr}\r\n"));
+    req.push_str("Accept: application/octet-stream\r\n");
+    req.push_str("Connection: close\r\n");
+    req.push_str("User-Agent: findany-update/1.0\r\n");
+    if let Some(t) = token {
+        req.push_str(&format!("Authorization: Bearer {t}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).map_err(|e| SnError::Io(format!("发送下载请求失败：{e}")))?;
+    stream.flush().ok();
+    let mut raw: Vec<u8> = Vec::with_capacity(1 << 20);
+    let mut buf = [0u8; 16384];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&buf[..n]);
+                if let Some((head, body)) = split_head_body(&raw) {
+                    if let Some(clen) = content_length(head) {
+                        let loaded = body.len().min(clen) as u64;
+                        on_progress(loaded, Some(clen as u64));
+                        if body.len() >= clen {
+                            break;
+                        }
+                    } else {
+                        on_progress(body.len() as u64, None);
+                    }
+                } else {
+                    on_progress(raw.len() as u64, None);
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::ConnectionReset => break,
+            Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => break,
+            Err(e) => return Err(SnError::Io(format!("读取下载响应失败：{e}"))),
+        }
+    }
+    if raw.is_empty() {
+        return Err(SnError::Io("下载更新包：服务端没有返回任何数据".into()));
+    }
+    let (head, body_bytes) = split_head_body(&raw).ok_or_else(|| SnError::Http("下载响应缺少头部结束标记".into()))?;
+    let head_str = String::from_utf8_lossy(head);
+    let mut lines = head_str.lines();
+    let status_line = lines.next().unwrap_or_default();
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| SnError::Http(format!("下载响应状态行不合法：{status_line}")))?;
+    let mut chunked = false;
+    let mut clen: Option<usize> = None;
+    for l in lines {
+        let Some((k, v)) = l.split_once(':') else { continue };
+        let k = k.trim().to_ascii_lowercase();
+        let v = v.trim();
+        match k.as_str() {
+            "transfer-encoding" if v.to_ascii_lowercase().contains("chunked") => chunked = true,
+            "content-length" => clen = v.parse().ok(),
+            _ => {}
+        }
+    }
+    let body = if chunked {
+        decode_chunked(body_bytes)?
+    } else {
+        match clen {
+            Some(n) if body_bytes.len() >= n => body_bytes[..n].to_vec(),
+            _ => body_bytes.to_vec(),
+        }
+    };
+    if !(200..300).contains(&status) {
+        let txt = String::from_utf8_lossy(&body).chars().take(300).collect::<String>();
+        return Err(SnError::Status(status, txt));
+    }
+    on_progress(body.len() as u64, Some(body.len() as u64));
+    Ok(body)
 }
 
 fn split_head_body(raw: &[u8]) -> Option<(&[u8], &[u8])> {
@@ -448,6 +617,45 @@ impl SnClient {
 
     pub fn login_path(&self) -> &str {
         &self.login_path
+    }
+
+    /// 查询观星台「客户端更新」：按应用（findany）+ 当前平台画像匹配当前发布包（需已登录 token）。
+    pub fn get_client_version(&self, app_key: &str) -> Result<Value> {
+        let os = if cfg!(target_os = "windows") { "windows" } else if cfg!(target_os = "macos") { "macos" } else { "linux" };
+        let arch = match std::env::consts::ARCH {
+            "x86_64" => "x86_64",
+            "aarch64" => "arm64",
+            "x86" => "x86",
+            "loongarch64" => "loongarch",
+            _ => "all",
+        };
+        let path = format!(
+            "/api/client/version?app_key={}&os={}&arch={}&renderer=auto&chip_vendor=all",
+            encode_component(app_key), encode_component(os), encode_component(arch)
+        );
+        let resp = request(&self.base, "GET", &path, self.token.as_deref(), None, self.timeout)?;
+        let text = resp.text();
+        if !(200..300).contains(&resp.status) {
+            return Err(SnError::Status(resp.status, text));
+        }
+        serde_json::from_str(&text).map_err(|e| SnError::Json(format!("{e}：{}", brief(&text))))
+    }
+
+    /// 下载观星台发布的客户端更新包（zip 字节，带 Bearer token；回调已下载字节/总字节）。
+    pub fn download_client_release<F: FnMut(u64, Option<u64>)>(&self, download_url: &str, on_progress: F) -> Result<Vec<u8>> {
+        let base = self.base.trim().trim_end_matches('/');
+        let u = download_url.trim();
+        let full = if u.starts_with("http://") || u.starts_with("https://") {
+            u.to_string()
+        } else if u.starts_with('/') {
+            let scheme = if base.starts_with("https://") { "https://" } else { "http://" };
+            let rest = base.strip_prefix("https://").or_else(|| base.strip_prefix("http://")).unwrap_or(base);
+            let authority = rest.split('/').next().unwrap_or(rest);
+            format!("{scheme}{authority}{u}")
+        } else {
+            format!("{base}/{u}")
+        };
+        download_get(&full, self.token.as_deref(), self.timeout, on_progress)
     }
 
     pub fn account_type(&self) -> String {
@@ -1170,7 +1378,9 @@ mod tests {
     fn base_and_encode() {
         assert_eq!(split_base("http://127.0.0.1:18081").unwrap(), ("127.0.0.1".into(), 18081, "".into()));
         assert_eq!(split_base("http://gw/shj").unwrap(), ("gw".into(), 80, "/shj".into()));
-        assert!(split_base("https://h").is_err());
+        assert_eq!(split_base("https://api.heg-shj.com").unwrap(), ("api.heg-shj.com".into(), 443, "".into()));
+        assert_eq!(split_base("https://api.heg-shj.com/shj/").unwrap(), ("api.heg-shj.com".into(), 443, "/shj".into()));
+        assert!(split_base("ftp://h").is_err());
         assert_eq!(encode_component("A$B#C D"), "A%24B%23C%20D");
     }
 

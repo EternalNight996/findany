@@ -36,21 +36,122 @@ pub fn config_path() -> PathBuf {
 #[derive(Debug, Default, Clone)]
 pub struct CliArgs {
     pub config: String,
+    /// `--auto` 一条命令直达：以下运行期覆盖（不写回配置文件；优先级 CLI 参数 > 环境变量 > findany.toml）
+    pub root_dir: Option<String>,
+    pub out_dir: Option<String>,
+    /// SHJ 账号 / 口令（`--uname` / `--passwd`，别名 --username/--user、--password）
+    pub uname: Option<String>,
+    pub passwd: Option<String>,
+    pub base_url: Option<String>,
+    /// SHJ 凭证覆盖（token 或 用户:口令）：`--shj-secret` / `--shj-token`
+    pub shj_secret: Option<String>,
+    /// 视源客户服务器 SecretKey：`--secret-key` / `--intune-secret` / `--intune-key`
+    pub intune_secret: Option<String>,
+    pub lot_no: Option<String>,
+    pub operator: Option<String>,
+    pub station_name: Option<String>,
+    pub station_code: Option<String>,
+    pub target: Option<String>,
+    /// 只处理/回传指定判型：`--type OA3`（同 --log-type/--types；auto/OA3/etest/e-autotest/海格旧测试2/3/视源测试3）
+    pub log_type: Option<String>,
+    pub work_mode: Option<String>,
+    pub dry_run: Option<bool>,
+    pub threads: Option<i64>,
+    /// `--gui`：带 GUI 窗口执行（配合 --auto 或单独使用：按参数/配置文件自动开跑并在界面实时显示进度）
+    pub gui: bool,
 }
 
 pub fn parse_args(argv: &[String]) -> CliArgs {
     let mut a = CliArgs::default();
     let mut i = 0;
+    let mut take = |i: &mut usize| -> Option<String> {
+        let v = argv.get(*i + 1).cloned();
+        if v.is_some() {
+            *i += 2;
+        } else {
+            *i += 1;
+        }
+        v
+    };
     while i < argv.len() {
         match argv[i].as_str() {
             "--config" => {
-                a.config = argv.get(i + 1).cloned().unwrap_or_default();
-                i += 2;
+                a.config = take(&mut i).unwrap_or_default();
+            }
+            "--dir" | "--root" | "--root-dir" | "--log-dir" => a.root_dir = take(&mut i),
+            "--out" | "--out-dir" => a.out_dir = take(&mut i),
+            "--uname" | "--username" | "--user" => a.uname = take(&mut i),
+            "--passwd" | "--password" => a.passwd = take(&mut i),
+            "--base" | "--base-url" | "--url" => a.base_url = take(&mut i),
+            "--shj-secret" | "--shj-token" => a.shj_secret = take(&mut i),
+            "--secret-key" | "--intune-secret" | "--intune-secret-key" | "--intune-key" => a.intune_secret = take(&mut i),
+            "--lot" | "--lot-no" | "--lot-no-fallback" => a.lot_no = take(&mut i),
+            "--operator" | "--op" => a.operator = take(&mut i),
+            "--station" | "--station-name" => a.station_name = take(&mut i),
+            "--station-code" => a.station_code = take(&mut i),
+            "--target" | "--upload-target" => a.target = take(&mut i),
+            "--type" | "--log-type" | "--types" => a.log_type = take(&mut i),
+            "--mode" | "--work-mode" => a.work_mode = take(&mut i),
+            "--dry-run" => {
+                a.dry_run = Some(true);
+                i += 1;
+            }
+            "--gui" => {
+                a.gui = true;
+                i += 1;
+            }
+            "--no-dry-run" | "--live" => {
+                a.dry_run = Some(false);
+                i += 1;
+            }
+            "--threads" => {
+                if let Some(v) = take(&mut i) {
+                    if let Ok(n) = v.trim().parse::<i64>() {
+                        a.threads = Some(n);
+                    }
+                }
             }
             _ => i += 1,
         }
     }
     a
+}
+
+impl CliArgs {
+    /// 是否带了运行期覆盖参数（用于「没有 findany.toml 也能一条命令跑」判断）
+    pub fn has_runtime_overrides(&self) -> bool {
+        self.root_dir.is_some()
+            || self.out_dir.is_some()
+            || self.uname.is_some()
+            || self.passwd.is_some()
+            || self.base_url.is_some()
+            || self.shj_secret.is_some()
+            || self.intune_secret.is_some()
+            || self.lot_no.is_some()
+            || self.operator.is_some()
+            || self.station_name.is_some()
+            || self.station_code.is_some()
+            || self.target.is_some()
+            || self.log_type.is_some()
+            || self.work_mode.is_some()
+            || self.dry_run.is_some()
+            || self.threads.is_some()
+    }
+}
+
+/// `--type/--log-type` 取值归一化（不区分大小写/空格；OA3 可写 OA3 / oa3 / etest(OA3)）
+pub fn normalize_log_type_arg(v: &str) -> Option<&'static str> {
+    let k = v.trim().to_ascii_lowercase().replace([' ', '_'], "");
+    match k.as_str() {
+        "auto" | "自动" | "自动识别" | "自动判型" => Some("auto"),
+        "oa3" | "etest(oa3)" | "etestoa3" => Some("etest(OA3)"),
+        "etest" => Some("etest"),
+        "e-autotest" | "eautotest" => Some("e-autotest"),
+        "海格旧测试2" => Some("海格旧测试2"),
+        "海格旧测试3" => Some("海格旧测试3"),
+        "视源测试3" => Some("视源测试3"),
+        _ => None,
+    }
 }
 
 /// 配置文件路径：显式 --config > 程序目录 findany.toml
@@ -68,7 +169,7 @@ pub const DEFAULT_TOML: &str = r#"# findany 配置（唯一配置文件；GUI �
 
 [filter]
 root_dir = ""                  # 方案一：SN 检索根目录；必填
-log_type = "auto"              # auto | etest(OA3) | etest | e-autotest | 海格旧测试2 | 海格旧测试3
+log_type = "auto"              # auto | etest(OA3) | etest | e-autotest | 海格旧测试2 | 海格旧测试3 | 视源测试3
 recursive = true
 ui_refresh_ms = 200            # 界面实时渲染间隔(ms)：每满这么久推一批给表格；0=只在结束时出结果
 name_filter = ""                # 文件名包含（子串，不分大小写）：空=不过滤（只挑名字带某段的文件）
@@ -76,37 +177,40 @@ mem_limit_mb = 0               # 内存上限(MB)：超过就主动安全停止�
 threads = 8                    # 并发线程 1~64：服务器上跑就调小（1~4），别抢生产任务
 throttle_ms = 0                # 每批之间的休眠(ms, 0~5000)：给 CPU/磁盘/网络盘让路，服务器上建议 20~200
 max_files = 0                  # 最多处理多少个文件(0=不限)：防目录跑飞
-cache_capacity_rows = 5000      # 行缓存容量(0=不限)：超过立即淘汰最旧，UI「加载更多」可拉回
+cache_capacity_rows = 100000    # 行缓存容量(0=不限，上限100000)：大批量首选；超过会淘汰最旧（不参与回传/导出）
+batch_dirs = true              # 根目录下多个一级子目录时按子目录分批（每批单独产物/回传，内存只跟单批有关）
 
 [run]
 auto_start = false             # 改 true：启动即自动「检测→回传→倒计时关」
 countdown_sec = 3              # 完成后倒计时，归零自动关程序
-auto_close = true
-process_priority = "normal"     # normal | below_normal | idle：服务器上建议 below_normal 或 idle（仅 Windows 生效）
-work_mode = "parse"             # 上次用的工作模式：scan 通用扫描 | parse 日志解析 | upload 数据回传
+auto_close = false
+process_priority = "below_normal"  # normal | below_normal | idle：服务器上用 below_normal（不抢生产资源，仅 Windows 生效）
+work_mode = "upload"            # 上次用的工作模式：scan 通用扫描 | parse 日志解析 | upload 数据回传
                                 # | retry 历史结果重传 | snquery SN 在线查询（按 SN 直查测试结果）
                                 # 启动时直接进这个模式的界面（点保存配置时自动写回）
 
 [upload]
 enabled = true
-target = "shj"                 # 回传目标：intunehelper 视源客户服务器 | shj SHJ服务器（OA3 过站）
-operator = ""                  # 操作员（shj 目标：日志里没有 worker_no 时用）
-lot_no = ""                    # 批次号（shj 目标：日志里没有 mo_lot_no 时用）
-station_name = "OA3"           # SHJ 工站名：OA3 回传固定工站 OA3（清空=取日志「工位任务」如 FFT/IFT/OA3；填了强制用它，必须命中平台工站映射）
-station_code = "SHJ001"        # SHJ 工站码：OA3→SHJ001，必须与平台「工站 → MES 连接映射」一致（清空=不上报）
-dry_run = true                 # 先 true 演练（只组包不打网），无误后改 false
-types = ["etest(OA3)"]         # 参与回传的判型
-cli_path = ""                  # 空=程序目录下 intunehelper_cli.exe
-secret_key = ""                # 正式回传必填；本文件勿提交仓库
-args = "upload --stdin --secret-key ~secret_key~"
+target = "shj"                 # 回传目标（显式选择，可多选）：""=未选校验拦 | "intunehelper" 视源客户服务器 | "shj" SHJ服务器 | "intunehelper,shj"
+                               # 视源客户服务器固定只接收 etest(OA3) 类型；SHJ 按下面 types 选择
+operator = ""                  # 操作员（SHJ 专属：日志里没有 worker_no 时用）
+lot_no = ""                    # 批次号（SHJ 专属：日志里没有 mo_lot_no 时用）
+station_name = ""               # SHJ 工站名：留空=自动（OA3 判型→OA3；其它取日志工位任务/文件名前缀；填了强制用它）
+station_code = ""               # SHJ 工站码：留空=不上报（平台不核对）；填了必须与平台「工站 → MES 连接映射」一致
+dry_run = false                # 生产回传；首次试跑可改 true 演练（只组包不打网），确认无误再改回 false
+types = ["auto"]                # SHJ 回传类型固定=自动识别全部已识别类型（etest(OA3)/etest/e-autotest/海格旧测试2/3/视源测试3）；只保留这一个选项，旧配置手选值加载时归一为 auto
+cli_path = ""                  # 视源专属：空=程序目录下 intunehelper_cli.exe（SHJ 永远用内置 shj-oa3-upload.exe）
+intune_secret_key = ""         # 视源客户服务器 SecretKey（正式回传必填；本文件可不存：findany --auto 可用环境变量 INTUNE_SECRET_KEY，环境优先；CLI 参数 --secret-key 优先）
+shj_secret_key = ""            # SHJ 凭证覆盖（token / 用户:口令；普通留空用 [shj] 登录态；findany --auto 可用环境变量 SHJ_UPLOAD_SECRET；写入本文件勿提交仓库）
+args = "upload --stdin --secret-key ~secret_key~"   # 视源专属参数模板
 timeout_sec = 60
 max_retries = 3
 
 # SHJ 观星台在线查询（「SN 在线直查」模式用；五个模式共用这一段）
 [shj]
-base_url = "http://127.0.0.1:18081"   # 服务端地址：只支持 http://（厂内局域网直连/反代地址）
-username = ""                   # 登录账号：SHJ 账号或 MES 账号（认证方式 auto 时自动选入口）
-password = ""                   # 登录口令；本文件勿提交仓库
+base_url = "https://api.heg-shj.com"   # SHJ 服务端新域名（支持 http:// 与 https://）；findany --auto 可用 --base 或环境变量 SHJ_BASE 覆盖
+username = ""                   # 登录账号：SHJ 账号或 MES 账号（认证方式 auto 时自动选入口）；findany --auto 可用环境变量 SHJ_USERNAME 覆盖（配置可不存账号）
+password = ""                   # 登录口令；本文件勿提交仓库；findany --auto 可用环境变量 SHJ_PASSWORD 覆盖（配置可不存口令）
 auth_mode = "auto"              # auto 按账号类型自动选 | shj 平台本地账号 | mes 客户 MES 账号
 remember_password = true        # true = 保存口令并在下次启动时自动登录；false = 口令不落盘、每次手动登录
 sn_list = ""                    # 检索词：SN / 批次号 / 工单号（一行一个；逗号/分号也可；支持 * 通配）
@@ -227,7 +331,7 @@ fn parse_at(doc: &toml::Value, pre: &str, base: &SearchConfig) -> SearchConfig {
     let j = sec(pre, "shj");
     // 老档 work_mode = "filter"：按「当时是否开了回传」拆成 upload / parse（未开回传=纯解析）
     let legacy_upload_on = bool_of(doc, &u, "enabled", base.enabled);
-    SearchConfig {
+    let mut cfg = SearchConfig {
         root_dir: str_of(doc, &f, "root_dir", &base.root_dir),
         name_filter: str_of(doc, &f, "name_filter", &base.name_filter),
         mem_limit_mb: int_of(doc, &f, "mem_limit_mb", base.mem_limit_mb).max(0),
@@ -256,14 +360,23 @@ fn parse_at(doc: &toml::Value, pre: &str, base: &SearchConfig) -> SearchConfig {
         log_type: str_of(doc, &f, "log_type", &base.log_type),
         enabled: bool_of(doc, &u, "enabled", base.enabled),
         dry_run: bool_of(doc, &u, "dry_run", base.dry_run),
-        types: str_list_of(doc, &u, "types", &base.types.iter().map(|s| s.as_str()).collect::<Vec<_>>()),
+        // 2026-12-19 业主口径：SHJ 回传类型只保留一个——自动识别（全部类型）；旧配置里手选的单一判型也归一为 auto。
+        types: vec!["auto".to_string()],
         cli_path: str_of(doc, &u, "cli_path", &base.cli_path),
         secret_key: str_of(doc, &u, "secret_key", &base.secret_key),
+        intune_secret_key: str_of(doc, &u, "intune_secret_key", &base.intune_secret_key),
+        shj_secret_key: str_of(doc, &u, "shj_secret_key", &base.shj_secret_key),
         args: str_of(doc, &u, "args", &base.args),
-        // 回传目标：intunehelper / shj 都合法；其它值（手改错）回落到 shj
+        // 回传目标：intunehelper / shj 逗号多选都合法；显式空/未知值 → 空（未选目标，校验会拦），不再静默回落 shj
         upload_target: {
             let t = str_of(doc, &u, "target", &base.upload_target);
-            if t == "intunehelper" || t == "shj" { t } else { "shj".to_string() }
+            let mut v: Vec<String> = Vec::new();
+            for x in t.split(',').map(|s| s.trim().to_ascii_lowercase()) {
+                if matches!(x.as_str(), "intunehelper" | "shj") && !v.contains(&x) {
+                    v.push(x);
+                }
+            }
+            v.join(",")
         },
         upload_operator: str_of(doc, &u, "operator", &base.upload_operator),
         upload_lot: str_of(doc, &u, "lot_no", &base.upload_lot),
@@ -299,6 +412,44 @@ fn parse_at(doc: &toml::Value, pre: &str, base: &SearchConfig) -> SearchConfig {
                 _ => base.work_mode.clone(),
             }
         },
+    };
+    // 旧字段 secret_key 迁移（2026-12-19 两目标凭证独立）：
+    // 新字段都为空且旧 secret_key 非空 → 按目标归属迁移：含视源 → 视源 SecretKey；否则 → SHJ 凭证覆盖。
+    // 迁移后运行时不再读旧 secret_key；保存时由 cfg_value("secret_key") 写空，避免二次迁移。
+    if cfg.intune_secret_key.trim().is_empty()
+        && cfg.shj_secret_key.trim().is_empty()
+        && !cfg.secret_key.trim().is_empty()
+    {
+        let old = cfg.secret_key.trim().to_string();
+        if cfg.upload_target_list().iter().any(|t| t == "intunehelper") {
+            cfg.intune_secret_key = old;
+        } else {
+            cfg.shj_secret_key = old;
+        }
+    }
+    // 运行时不再读旧字段；保存时写空，避免旧值残留导致将来再次迁移。
+    cfg.secret_key.clear();
+    // 旧 SHJ 域名迁移（2026-12-24 更新为 api.heg-shj.com）
+    migrate_shj_domain(&mut cfg);
+    cfg
+}
+
+/// 旧 SHJ 接口域名自动迁移到新域名（只迁移已知旧域名 api.shj.com，保留路径/端口；厂内 IP 或自定义地址不动）
+pub fn migrate_shj_domain(cfg: &mut SearchConfig) {
+    let raw = cfg.shj_base_url.trim().to_string();
+    if raw.is_empty() {
+        return;
+    }
+    let lower = raw.to_ascii_lowercase();
+    for old in ["https://api.shj.com", "http://api.shj.com"] {
+        if lower == old || lower.starts_with(&format!("{old}/")) || lower.starts_with(&format!("{old}:")) {
+            let mut rest = raw[old.len()..].to_string();
+            if rest == ":443" || rest == ":80" {
+                rest.clear();
+            }
+            cfg.shj_base_url = format!("https://api.heg-shj.com{rest}");
+            return;
+        }
     }
 }
 
@@ -406,6 +557,8 @@ fn upload_keys() -> Vec<(&'static str, &'static str)> {
         ("types", "types"),
         ("cli_path", "cli_path"),
         ("secret_key", "secret_key"),
+        ("intune_secret_key", "intune_secret_key"),
+        ("shj_secret_key", "shj_secret_key"),
         ("args", "args"),
         ("target", "upload_target"),
         ("operator", "upload_operator"),
@@ -497,6 +650,8 @@ fn cfg_value(cfg: &SearchConfig, key: &str) -> Value {
         "types" => Value::Array(cfg.types.iter().map(|t| Value::String(t.clone())).collect()),
         "cli_path" => Value::String(cfg.cli_path.clone()),
         "secret_key" => Value::String(cfg.secret_key.clone()),
+        "intune_secret_key" => Value::String(cfg.intune_secret_key.clone()),
+        "shj_secret_key" => Value::String(cfg.shj_secret_key.clone()),
         "args" => Value::String(cfg.args.clone()),
         "upload_target" => Value::String(cfg.upload_target.clone()),
         "upload_operator" => Value::String(cfg.upload_operator.clone()),

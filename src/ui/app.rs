@@ -259,11 +259,21 @@ pub struct FindanyApp {
     cfg_sel: usize,
     /// 启动自动登录只尝试一次（避免登录失败后每帧重试）
     auto_login_tried: bool,
+    /// 自动开跑只触发一次（--gui / auto_start；需等 SHJ 自动登录完成后再开跑）
+    auto_started: bool,
+    /// CLI `--type` 指定的回传类型（非 auto 时锁定，界面不再把它重置为「自动识别（全部类型）」）
+    forced_upload_type: Option<String>,
+    /// SHJ 观星台客户端自动更新状态（与 shj-client 同方案）
+    update: crate::core::selfupdate::UpdateState,
 }
 
 impl FindanyApp {
     pub fn new(cfg: SearchConfig, proc_dir: std::path::PathBuf, font_note: String, auto_mode: bool) -> Self {
         let start_mode = WorkMode::from_key(&cfg.work_mode);
+        let forced_upload_type = {
+            let non_auto: Vec<String> = cfg.types.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty() && s != "auto").collect();
+            if non_auto.len() == 1 { Some(non_auto[0].clone()) } else { None }
+        };
         // 没显式装载模版时，五个模式先都拿到这一份（之后各自独立演化）
         let cfg_modes = [cfg.clone(), cfg.clone(), cfg.clone(), cfg.clone(), cfg.clone()];
         let mut logs = Vec::new();
@@ -314,12 +324,15 @@ impl FindanyApp {
             job_started: None,
             scan_out_dir: String::new(),
             font_note,
+            update: crate::core::selfupdate::UpdateState::new(proc_dir.clone()),
             proc_dir,
             shj_session: None,
             login_rx: None,
             view: View::Main,
             cfg_sel: 0,
             auto_login_tried: false,
+            auto_started: false,
+            forced_upload_type,
         };
         app
     }
@@ -792,11 +805,11 @@ impl FindanyApp {
         // SHJ 目标用「配置」里的登录态（不再每轮用账号口令登录）
         if let Some(t) = self.shj_token() {
             for p in rcfg.profiles.iter_mut() {
-                if p.target_label == "SHJ服务器" {
+                if p.target_key == "shj" {
                     p.secret_key = t.clone();
                 }
             }
-            if rcfg.profile.target_label == "SHJ服务器" {
+            if rcfg.profile.target_key == "shj" {
                 rcfg.profile.secret_key = t;
             }
         }
@@ -823,7 +836,7 @@ impl FindanyApp {
                 "重传回传 CLI：{}  类型：{}  SecretKey：{}  {}",
                 rcfg.profile.cli_path,
                 rcfg.upload_types.join(","),
-                if self.cfg.secret_key.trim().is_empty() { "空" } else { "已填" },
+                if self.cfg.intune_secret_key.trim().is_empty() && self.cfg.shj_secret_key.trim().is_empty() { "空" } else { "已填" },
                 if rcfg.dry_run { "dry-run（不真调 CLI）" } else { "正式回传" }
             ),
         );
@@ -867,11 +880,11 @@ impl FindanyApp {
         if upload {
             if let Some(t) = self.shj_token() {
                 for p in rcfg.profiles.iter_mut() {
-                    if p.target_label == "SHJ服务器" {
+                    if p.target_key == "shj" {
                         p.secret_key = t.clone();
                     }
                 }
-                if rcfg.profile.target_label == "SHJ服务器" {
+                if rcfg.profile.target_key == "shj" {
                     rcfg.profile.secret_key = t;
                 }
             }
@@ -1250,7 +1263,7 @@ impl FindanyApp {
         };
         if let Some(t) = self.shj_token() {
             for p in profiles.iter_mut() {
-                if p.target_label == "SHJ服务器" {
+                if p.target_key == "shj" {
                     p.secret_key = t.clone();
                 }
             }
@@ -1476,11 +1489,13 @@ impl FindanyApp {
                 self.summary = outcome.summary.clone();
                 let line = {
                     let s = &self.summary;
+                    let excl = if s.upload_excluded > 0 { format!("，不适用 {}", s.upload_excluded) } else { String::new() };
                     if self.mode == WorkMode::Retry {
                         format!(
-                            "重传完成：文件 {}/{}，回传 成功 {} / 冲突 {} / 失败 {}{}",
+                            "重传完成：文件 {}/{}，回传 成功 {} / 冲突 {} / 失败 {}{}{}",
                             s.extracted, s.total, s.upload_ok, s.upload_conflict, s.upload_fail,
-                            if s.upload_dry > 0 { format!(" / dry-run {}", s.upload_dry) } else { String::new() }
+                            if s.upload_dry > 0 { format!(" / dry-run {}", s.upload_dry) } else { String::new() },
+                            excl
                         )
                     } else if self.mode == WorkMode::Parse {
                         format!(
@@ -1489,9 +1504,10 @@ impl FindanyApp {
                         )
                     } else {
                         format!(
-                            "回传完成：提取 {}/{}（未知类型 {}），回传 成功 {} / 冲突 {} / 失败 {}{}",
+                            "回传完成：提取 {}/{}（未知类型 {}），回传 成功 {} / 冲突 {} / 失败 {}{}{}",
                             s.extracted, s.total, s.unknown, s.upload_ok, s.upload_conflict, s.upload_fail,
-                            if s.upload_dry > 0 { format!(" / dry-run {}", s.upload_dry) } else { String::new() }
+                            if s.upload_dry > 0 { format!(" / dry-run {}", s.upload_dry) } else { String::new() },
+                            excl
                         )
                     }
                 };
@@ -1739,6 +1755,28 @@ impl FindanyApp {
                     let ok = self.save_now();
                     self.mark_saved(ok);
                 }
+                // 客户端自动更新：顶栏版本状态 / 有新版本「立即更新」快捷入口（与 SHJ 客户端同操作）
+                if self.shj_session.is_some() {
+                    let has_latest = !self.update.latest.trim().is_empty();
+                    let newer = self.update.has_newer();
+                    let updating = self.update.updating;
+                    if newer {
+                        let label = if updating { "正在更新中…" } else { "有新版本 立即更新" };
+                        let b = ui.add_enabled(!updating, egui::Button::new(theme::body(label, p)).min_size(egui::vec2(0.0, BTN_H)));
+                        if b.on_hover_text(format!("发现新版本 v{}，点击立即下载并自动安装重启", self.update.latest)).clicked() {
+                            if let Some(api) = self.update_api() { self.update.quick_update(api); }
+                        }
+                    } else if has_latest {
+                        if ui.add(egui::Button::new(theme::body("版本已是最新", p)).min_size(egui::vec2(0.0, BTN_H))).on_hover_text("打开：项目配置 → 客户端更新").clicked() {
+                            self.view = View::Config;
+                            self.cfg_sel = 6;
+                        }
+                    } else if self.update.busy {
+                        ui.label(theme::dim("检查更新中…", p));
+                    } else if ui.add(egui::Button::new(theme::body("检查更新", p)).min_size(egui::vec2(0.0, BTN_H))).clicked() {
+                        if let Some(api) = self.update_api() { self.update.spawn_check(api); }
+                    }
+                }
                 // 配置：SHJ 账号口令在这里登录一次，在线检索与回传共用登录态
                 let cfg_label = if self.shj_session.is_some() { "项目配置" } else { "登录" };
                 if ui
@@ -1846,8 +1884,8 @@ impl FindanyApp {
         let user = self.cfg.shj_username.trim().to_string();
         let pass = self.cfg.shj_password.clone();
         let mode = self.cfg.shj_auth_mode.clone();
-        if !base.starts_with("http://") {
-            self.feedback("err", "服务端地址要以 http:// 开头");
+        if !base.starts_with("http://") && !base.starts_with("https://") {
+            self.feedback("err", "服务端地址要以 http:// 或 https:// 开头");
             return;
         }
         if user.is_empty() || pass.is_empty() {
@@ -1904,8 +1942,8 @@ impl FindanyApp {
                 self.feedback("ok", format!("SHJ 已登录：{}（{}）", s.username, s.login_path));
                 self.shj_session = Some(s);
                 self.login_rx = None;
-                // 登录成功：整页切到项目配置（统一登录点的去向）
-                self.view = View::Config;
+                // 登录成功：普通流程切到项目配置；--gui 自动执行模式直接进主界面看进度/结果（不跳配置页）
+                self.view = if self.auto_mode { View::Main } else { View::Config };
                 self.need_repaint = true;
             }
             Ok(Err(e)) => {
@@ -1927,6 +1965,16 @@ impl FindanyApp {
     /// 当前可用的 SHJ token：服务端 + 账号与配置一致才算（改了就得重登）
     fn shj_token(&self) -> Option<String> {
         self.shj_session.as_ref().filter(|s| s.matches(&self.cfg)).map(|s| s.token.clone())
+    }
+
+    /// 客户端更新 API（复用 SHJ 登录态；未登录/登录信息已变更时返回 None）
+    fn update_api(&self) -> Option<crate::core::selfupdate::UpdateApi> {
+        let token = self.shj_token()?;
+        Some(crate::core::selfupdate::UpdateApi {
+            base: self.cfg.shj_base_url.trim().to_string(),
+            token,
+            timeout: std::time::Duration::from_secs_f64(self.cfg.shj_timeout_sec.max(3.0)),
+        })
     }
 
     /// 统一入口：已登录 → 项目配置页；未登录 → 登录页
@@ -1953,7 +2001,7 @@ impl FindanyApp {
             ui.add(
                 egui::TextEdit::singleline(&mut self.cfg.shj_base_url)
                     .desired_width(380.0)
-                    .hint_text("http://127.0.0.1:18081"),
+                    .hint_text("https://api.heg-shj.com"),
             );
             ui.end_row();
             ui.label(RichText::new("账号").size(SIZE_BODY).color(p.text2));
@@ -1990,7 +2038,7 @@ impl FindanyApp {
                 });
             ui.end_row();
         });
-        ui.label(theme::dim("只支持 http://；两类账号互斥，用错入口服务端会 400 提示该换的接口", p));
+        ui.label(theme::dim("支持 http:// 与 https://（新域名 https://api.heg-shj.com）；两类账号互斥，用错入口服务端会 400 提示该换的接口", p));
         let mut remember = self.cfg.remember_password;
         if ui
             .checkbox(&mut remember, RichText::new("保存密码，下次自动登录").size(SIZE_BODY))
@@ -2053,18 +2101,21 @@ impl FindanyApp {
         ui.add_space(6.0);
         ui.label(RichText::new("配置项").size(SIZE_BODY).strong());
         ui.add_space(4.0);
-        let items: [Option<WorkMode>; 6] = [
+        let items: [Option<WorkMode>; 7] = [
             None,
             Some(WorkMode::Scan),
             Some(WorkMode::Parse),
             Some(WorkMode::Upload),
             Some(WorkMode::Retry),
             Some(WorkMode::SnQuery),
+            None,
         ];
         for (i, m) in items.iter().enumerate() {
-            let label = m
-                .map(|x| x.label().to_string())
-                .unwrap_or_else(|| "通用配置".to_string());
+            let label = if i == 6 {
+                "客户端更新".to_string()
+            } else {
+                m.map(|x| x.label().to_string()).unwrap_or_else(|| "通用配置".to_string())
+            };
             let selected = self.cfg_sel == i;
             if ui
                 .add(
@@ -2091,6 +2142,14 @@ impl FindanyApp {
     /// 配置页右侧：按左侧选中项渲染（模式配置 / 通用配置）
     fn config_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
         ui.add_space(4.0);
+        if self.cfg_sel == 6 {
+            ui.label(RichText::new("项目配置 · 客户端更新").size(SIZE_HEAD).strong());
+            ui.separator();
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                self.update_page(ui, p);
+            });
+            return;
+        }
         let title = if self.cfg_sel == 0 {
             "项目配置 · 通用配置".to_string()
         } else {
@@ -2109,9 +2168,11 @@ impl FindanyApp {
         });
     }
 
-    /// 主界面左侧：**只保留必要搜索**（其余配置项都迁到「配置」里，登录后进入）
-    /// 回传目标多选（主界面左侧与配置页共用）
-    fn upload_target_checks(&mut self, ui: &mut egui::Ui, p: &Palette) {
+    /// 回传目标 + 回传类型（主界面左侧与「配置 → 数据回传/历史结果重传」共用同一组件）：
+    /// - 目标复选框可多选、可全不选：取消全部时保持未选（upload_target=""），**不静默回落 SHJ**；校验会拦住「请至少选择一个回传目标」。
+    /// - 视源客户服务器固定只接收 `etest(OA3)`（只读）；SHJ 的 `types` 独立选择（自动识别全部类型 / 单个已知判型）。
+    /// - 历史结果重传同样按目标显示：SHJ=自动识别（全部类型）；只勾视源=固定只读 etest(OA3)。历史 xlsx 里各判型的行按目标各自路由。
+    fn upload_target_and_type_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         ui.horizontal_wrapped(|ui| {
             row_label(ui, p, "回传目标");
             let list = self.cfg.upload_target_list();
@@ -2138,10 +2199,38 @@ impl FindanyApp {
                 if has_shj {
                     v.push("shj");
                 }
-                // 两个都不勾 = 不合法：回落 SHJ，避免「选了但没目标」
-                self.cfg.upload_target = if v.is_empty() { "shj".into() } else { v.join(",") };
+                // 取消全部目标时保持未选（upload_target=""），不自动改回 shj；点开始时由校验拦住
+                self.cfg.upload_target = v.join(",");
             }
         });
+        let targets = self.cfg.upload_target_list();
+        let has_shj = targets.iter().any(|t| t == "shj");
+        let has_int = targets.iter().any(|t| t == "intunehelper");
+        ui.label(theme::dim(
+            "可多选：各目标按自身接收类型独立回传（视源仅接收 etest(OA3)）",
+            p,
+        ));
+        if targets.is_empty() {
+            ui.colored_label(egui::Color32::from_rgb(0xB4, 0x53, 0x09), "请至少选择一个回传目标");
+        }
+        if has_shj {
+            // SHJ 专属：默认自动识别（全部类型）；用 CLI `--type` 指定过判型时保持该限制（GUI --gui 同样只回传指定类型）
+            self.cfg.types = vec![self.forced_upload_type.clone().unwrap_or_else(|| "auto".to_string())];
+            ui.horizontal(|ui| {
+                row_label(ui, p, "SHJ 回传类型");
+                let label = match self.forced_upload_type.as_deref() {
+                    Some(t) => format!("{t}（--type 指定）"),
+                    None => "自动识别（全部类型）".to_string(),
+                };
+                ui.label(theme::body(&label, p));
+            });
+        } else if has_int {
+            // 只勾视源：固定只读 OA3，不显示 SHJ 的自动识别下拉
+            ui.horizontal(|ui| {
+                row_label(ui, p, "回传类型");
+                ui.label(theme::body("etest(OA3)", p));
+            });
+        }
     }
 
     fn config_panel(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -2266,10 +2355,10 @@ impl FindanyApp {
             }
         }
 
-        // 回传档：左侧直接给「回传目标」（可多选），不用进配置页也能改
+        // 回传档：左侧直接给「回传目标 + 回传类型」（与配置页共用同一组件），不用进配置页也能改
         if matches!(self.mode, WorkMode::Upload | WorkMode::Retry) {
             ui.add_space(6.0);
-            self.upload_target_checks(ui, p);
+            self.upload_target_and_type_ui(ui, p);
         }
 
     }
@@ -2524,82 +2613,15 @@ impl FindanyApp {
                 ("数据回传", "解析 .log 后逐台回传")
             };
             group(ui, p, gtitle, ghint, |ui| {
-                // 回传目标：可多选（勾几个就把同一台依次发给几个目标，同步回传）
-                ui.horizontal_wrapped(|ui| {
-                    row_label(ui, p, "回传目标");
-                    let list = self.cfg.upload_target_list();
-                    let mut has_int = list.iter().any(|t| t == "intunehelper");
-                    let mut has_shj = list.iter().any(|t| t == "shj");
-                    let mut changed = false;
-                    if ui
-                        .checkbox(&mut has_int, RichText::new("视源客户服务器").size(SIZE_BODY))
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                    if ui
-                        .checkbox(&mut has_shj, RichText::new("SHJ服务器").size(SIZE_BODY))
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                    if changed {
-                        let mut v: Vec<&str> = Vec::new();
-                        if has_int {
-                            v.push("intunehelper");
-                        }
-                        if has_shj {
-                            v.push("shj");
-                        }
-                        // 两个都不勾 = 不合法：回落 SHJ，避免「选了但没目标」
-                        self.cfg.upload_target = if v.is_empty() { "shj".into() } else { v.join(",") };
-                    }
-                });
+                // 回传目标 + 回传类型：与主界面左侧共用同一个组件（目标可多选/可全不选不回落；视源固定只读 OA3）
+                self.upload_target_and_type_ui(ui, p);
                 let has_shj = self.cfg.upload_target_list().iter().any(|t| t == "shj");
                 let has_int = self.cfg.upload_target_list().iter().any(|t| t == "intunehelper");
-                ui.label(theme::dim(
-                    "可多选：同一台会依次发给选中的每个目标（同步回传）；勾哪个就显示哪个目标的参数",
-                    p,
-                ));
-                if is_retry {
-                    // 重传：历史结果文件只有 xlsx、回传口径只有 etest(OA3)，所以各自只有一个选项
-                    ui.horizontal(|ui| {
-                        row_label(ui, p, "回传类型");
-                        let cur = self.cfg.types.first().cloned().unwrap_or_else(|| "etest(OA3)".to_string());
-                        egui::ComboBox::from_id_salt("retry_upload_type")
-                            .width(180.0)
-                            .selected_text(cur.as_str())
-                            .show_ui(ui, |ui| {
-                                if ui.selectable_label(cur == "etest(OA3)", "etest(OA3)").clicked() {
-                                    self.cfg.types = vec!["etest(OA3)".to_string()];
-                                }
-                            });
-                    });
-                } else {
-                    // 解析出来的判型里，哪些参与回传（默认只回传 OA3）
-                    ui.horizontal(|ui| {
-                        row_label(ui, p, "回传类型");
-                        let cur = self.cfg.types.first().cloned().unwrap_or_else(|| "etest(OA3)".to_string());
-                        egui::ComboBox::from_id_salt("upload_type")
-                            .width(180.0)
-                            .selected_text(cur.as_str())
-                            .show_ui(ui, |ui| {
-                                for (label, val) in [
-                                    ("etest(OA3)", LogType::EtestOa3.as_str()),
-                                    ("etest", LogType::Etest.as_str()),
-                                    ("e-autotest", LogType::Eautotest.as_str()),
-                                    ("海格旧测试2", LogType::HegAutotest2.as_str()),
-                                    ("海格旧测试3", LogType::HegAutotest3.as_str()),
-                                ] {
-                                    if ui.selectable_label(cur == val, label).clicked() {
-                                        self.cfg.types = vec![val.to_string()];
-                                    }
-                                }
-                            });
-                    });
-                }
+                let _ = is_retry;
                 ui.checkbox(&mut self.cfg.dry_run, RichText::new("dry-run（只组包校验，不调 CLI）").size(SIZE_BODY));
                 if has_shj {
+                    ui.separator();
+                    ui.label(theme::body("SHJ服务器", p));
                     // SHJ 观星台：服务端 / 账号在「登录」里；这里配置工站名 / 工站码 / 兜底
                     ui.horizontal(|ui| {
                         row_label(ui, p, "工站名");
@@ -2610,7 +2632,7 @@ impl FindanyApp {
                         )
                         .on_hover_text(
                             "上报的 station_name：必须命中平台「工站 → MES 连接映射」（OA3/IFT/FFT/BFT/BATTERY/PC外观/PC包装1…）。\n\
-                             留空 = 取日志自己的「工位任务」（task_tag），日志里没有才回落 OA3。",
+                             留空 = 自动识别：OA3 判型用 OA3；其它类型取日志「工位任务」（task_tag），缺失取文件名前缀（如 BATTERY）。",
                         );
                         row_label(ui, p, "工站码");
                         ui.add(
@@ -2624,7 +2646,7 @@ impl FindanyApp {
                         );
                     });
                     ui.label(theme::dim(
-                        "工站名留空=跟随日志工位任务；工站码留空=不上报。批次 / 操作员取日志，缺失时用下面兜底",
+                        "工站名留空=自动（OA3 判型→OA3；其它取日志工位任务/文件名前缀）；工站码留空=不上报。批次 / 操作员取日志，缺失时用下面兜底",
                         p,
                     ));
                     ui.horizontal(|ui| {
@@ -2640,7 +2662,7 @@ impl FindanyApp {
                     ui.horizontal(|ui| {
                         row_label(ui, p, "凭证覆盖");
                         ui.add(
-                            egui::TextEdit::singleline(&mut self.cfg.secret_key)
+                            egui::TextEdit::singleline(&mut self.cfg.shj_secret_key)
                                 .password(true)
                                 .desired_width(f32::INFINITY)
                                 .hint_text("可留空：留空=用登录态；也可填 token"),
@@ -2648,6 +2670,14 @@ impl FindanyApp {
                     });
                 }
                 if has_int {
+                    ui.separator();
+                    ui.label(theme::body("视源客户服务器", p));
+                    // 接收类型固定只读：视源客户服务器只接收 OA3 数据，其他判型不会发给视源
+                    ui.horizontal(|ui| {
+                        row_label(ui, p, "接收类型");
+                        ui.label(theme::body("etest(OA3)", p));
+                    });
+                    ui.label(theme::dim("视源客户服务器只接收 OA3 数据，其他判型不会发给视源", p));
                     // 视源客户服务器：通用 CLI（intunehelper_cli.exe）+ SecretKey + 参数模板
                     ui.horizontal(|ui| {
                         row_label(ui, p, "CLI 路径");
@@ -2667,7 +2697,7 @@ impl FindanyApp {
                     });
                     ui.horizontal(|ui| {
                         row_label(ui, p, "SecretKey");
-                        ui.add(egui::TextEdit::singleline(&mut self.cfg.secret_key).password(true).desired_width(f32::INFINITY));
+                        ui.add(egui::TextEdit::singleline(&mut self.cfg.intune_secret_key).password(true).desired_width(f32::INFINITY));
                     });
                     ui.horizontal(|ui| {
                         row_label(ui, p, "参数模板");
@@ -3042,13 +3072,13 @@ impl FindanyApp {
                     self.open_out_dir();
                 }
                 // 历史结果重传：**选目录 + 递归**（输出根→历次批次一次全跑）。
-                // 只重传「回传状态为空/失败/dry-run」的行，结果写回各自原 xlsx（写前自动备份）。
+                // 只重传「回传状态为空/失败/dry-run」的行；已过站、已存在记录（含重复过站）等成功行跳过，结果写回各自原 xlsx（写前自动备份）。
                 if self.mode == WorkMode::Upload
                     && ui
                         .add(egui::Button::new(theme::body("从历史结果重传", p)).min_size(egui::vec2(140.0, BTN_H)))
                         .on_hover_text(
                             "选一个目录（输出根 / 某个批次目录），递归找里面所有 filter_result.xlsx：\n\
-                             只重传「回传状态为空 / 失败 / dry-run」的行，成功与「冲突(人工)」跳过。\n\
+                             只重传「回传状态为空 / 失败 / dry-run」的行；已过站、已存在记录（含重复过站）等成功行跳过。\n\
                              回传参数用当前界面配置；结果写回各自原文件（写前自动备份 .bak-时间戳）。",
                         )
                         .clicked()
@@ -3250,6 +3280,221 @@ impl FindanyApp {
                 }
             });
         });
+    }
+
+    /// 启动/登录后检查到新版本时的升级弹窗（与 SHJ 客户端同显示操作：立即升级/稍后/下次不再提醒；强制更新不可跳过）
+    fn update_prompt_window(&mut self, ctx: &egui::Context, p: &Palette) {
+        if !self.update.upgrade_prompt { return; }
+        let mut do_update = false;
+        let mut do_install = false;
+        let mut later = false;
+        let mut skip = false;
+        egui::Window::new("发现新版本")
+            .id(egui::Id::new("findany_startup_upgrade_prompt"))
+            .collapsible(false)
+            .resizable(false)
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_width(540.0)
+            .show(ctx, |ui| {
+                ui.label(RichText::new(format!("发现新版本 v{}", self.update.latest)).size(18.0).strong());
+                if self.update.mandatory {
+                    ui.colored_label(p.err, "此版本为强制更新：请立即升级，升级完成后才能继续使用");
+                } else {
+                    ui.label("有新版本可用，是否现在在线升级？点「立即升级」将自动下载、安装并重启；也可点「稍后」或「下次不再提醒」跳过（稍后可在「项目配置 → 客户端更新」手动更新）");
+                }
+                if !self.update.channel.is_empty() || self.update.size_bytes > 0 {
+                    ui.label(RichText::new(format!(
+                        "通道：{}  大小：{}",
+                        if self.update.channel.is_empty() { "-" } else { &self.update.channel },
+                        if self.update.size_bytes > 0 { format!("{:.1} MB", self.update.size_bytes as f64 / 1048576.0) } else { "-".into() }
+                    )).size(SIZE_SMALL).color(p.text2));
+                }
+                if !self.update.notes.is_empty() {
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new(&self.update.notes).size(SIZE_SMALL)).wrap().selectable(true));
+                    });
+                }
+                if !self.update.err.is_empty() {
+                    ui.add_space(4.0);
+                    ui.colored_label(p.err, format!("✖ {}", self.update.err));
+                }
+                if self.update.updating || (self.update.update_progress > 0.0 && self.update.update_progress < 1.0) {
+                    ui.add_space(6.0);
+                    let frac = if self.update.update_progress.is_finite() { self.update.update_progress.clamp(0.0, 1.0) } else { 0.0 };
+                    ui.add(egui::ProgressBar::new(frac).desired_width(f32::INFINITY).desired_height(16.0).animate(self.update.updating).text(format!("{:.0}%", frac * 100.0)));
+                    if !self.update.update_msg.is_empty() {
+                        ui.label(RichText::new(&self.update.update_msg).size(SIZE_SMALL).color(p.text2));
+                    }
+                } else if !self.update.update_msg.is_empty() && self.update.staged_dir.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(&self.update.update_msg).size(SIZE_SMALL).color(p.text2));
+                }
+                ui.add_space(8.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if !self.update.staged_dir.is_empty() {
+                        if self.update.auto_install_pending {
+                            ui.spinner();
+                            ui.label(RichText::new("正在自动安装并重启客户端…").size(SIZE_SMALL).color(p.text2));
+                        } else if ui.button(RichText::new(format!("重启并安装 v{}", self.update.latest)).color(p.ok)).clicked() && !self.update.updating {
+                            do_install = true;
+                        }
+                    } else if !self.update.updating {
+                        if ui.add_enabled(!self.update.busy, egui::Button::new(RichText::new("立即升级").color(p.ok)).fill(p.ok.gamma_multiply(0.15))).clicked() {
+                            do_update = true;
+                        }
+                    }
+                    if self.update.updating {
+                        ui.spinner();
+                        ui.label(RichText::new(format!("正在处理（{}）…", if self.update.update_stage.is_empty() { "下载" } else { &self.update.update_stage })).size(SIZE_SMALL).color(p.text2));
+                    }
+                    if !self.update.mandatory {
+                        if ui.add_enabled(!self.update.updating, egui::Button::new("稍后")).clicked() { later = true; }
+                        if ui.add_enabled(!self.update.updating, egui::Button::new("下次不再提醒")).on_hover_text("忽略此版本的启动弹窗；观星台发布更新版本或强制更新时会再次提示").clicked() { skip = true; }
+                    }
+                });
+            });
+        if do_update {
+            if let Some(api) = self.update_api() { self.update.spawn_update(api); }
+        }
+        if do_install {
+            if let Err(e) = self.update.start_installer() { self.update.err = e; }
+        }
+        if later { self.update.dismiss_later(); }
+        if skip { self.update.skip_this_version(); }
+    }
+
+    /// 项目配置 → 客户端更新页（与 SHJ 客户端同一套显示/操作：本机版本、最新版本、自动检查间隔、检查更新、立即更新、进度条、更新说明）
+    fn update_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        use crate::core::selfupdate::{is_newer, APP_KEY, LOCAL_VERSION};
+        self.update.load_prefs();
+        let api = self.update_api();
+        if api.is_some() && self.update.should_auto_check() {
+            self.update.auto_tried = true;
+            if let Some(a) = api.clone() { self.update.spawn_check(a); }
+        }
+        let server = if self.update_api().is_some() { Some(self.cfg.shj_base_url.trim().to_string()) } else { None };
+        let has_newer = self.update.has_newer();
+        egui::Grid::new("findany_update_versions").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+            row_label(ui, p, "本机版本：");
+            ui.label(RichText::new(LOCAL_VERSION).strong());
+            ui.end_row();
+            row_label(ui, p, "本机类型：");
+            let os = if cfg!(target_os = "windows") { "windows" } else if cfg!(target_os = "macos") { "macos" } else { "linux" };
+            let arch = match std::env::consts::ARCH { "x86_64" => "x86_64", "aarch64" => "arm64", "x86" => "x86", "loongarch64" => "loongarch", _ => "all" };
+            ui.label(RichText::new(format!("{APP_KEY} / {os} / {arch} / auto / all")).color(p.text2));
+            ui.end_row();
+            row_label(ui, p, "观星台：");
+            ui.label(server.clone().unwrap_or_else(|| "（未登录 / 未连接）".into()));
+            ui.end_row();
+            row_label(ui, p, "最新版本：");
+            if self.update.latest.is_empty() {
+                ui.label(RichText::new("—（点「检查更新」）").color(p.text2));
+            } else {
+                ui.label(RichText::new(format!("{}  {}", self.update.latest, if has_newer { "← 有新版本" } else { "（已是最新）" })).color(if has_newer { p.warn } else { p.ok }).strong());
+            }
+            ui.end_row();
+            if !self.update.pub_date.is_empty() {
+                row_label(ui, p, "发布时间：");
+                ui.label(&self.update.pub_date);
+                ui.end_row();
+            }
+            if !self.update.checked_at.is_empty() {
+                row_label(ui, p, "上次检查：");
+                ui.label(RichText::new(&self.update.checked_at).color(p.text2));
+                ui.end_row();
+            }
+        });
+        ui.add_space(4.0);
+        let mut changed = false;
+        let mut auto = self.update.auto_check;
+        ui.horizontal(|ui| {
+            if ui.checkbox(&mut auto, "自动检查更新").changed() { self.update.auto_check = auto; changed = true; }
+            ui.add_space(12.0);
+            ui.label("间隔");
+            let mut iv = self.update.interval_min as i64;
+            if ui.add(egui::DragValue::new(&mut iv).range(5..=(24 * 60)).suffix(" 分钟").speed(5.0)).changed() {
+                self.update.interval_min = iv.clamp(5, 24 * 60) as u32;
+                changed = true;
+            }
+            ui.label(RichText::new("（本地偏好，存于程序目录 update_prefs.json）").size(SIZE_SMALL).color(p.text2));
+        });
+        if changed {
+            if let Err(e) = self.update.save_prefs() { self.update.err = e; }
+        }
+        ui.add_space(4.0);
+        let mut check = false;
+        let mut do_update = false;
+        let mut do_install = false;
+        let mut open_site = false;
+        let has_api = self.update_api().is_some();
+        let staged = !self.update.staged_dir.is_empty();
+        let updating = self.update.updating;
+        let busy = self.update.busy;
+        let download_url_empty = self.update.download_url.trim().is_empty();
+        let latest_json = self.update.latest_json.clone();
+        ui.horizontal(|ui| {
+            if ui.add_enabled(has_api && !busy, egui::Button::new("检查更新")).clicked() { check = true; }
+            if has_newer && !download_url_empty {
+                if staged {
+                    if ui.add_enabled(!updating, egui::Button::new(format!("重启并安装 v{}", self.update.latest))).clicked() { do_install = true; }
+                } else if ui.add_enabled(!updating, egui::Button::new("立即更新")).clicked() {
+                    do_update = true;
+                }
+            } else if !latest_json.is_empty() && ui.button("打开更新站").clicked() {
+                open_site = true;
+            }
+            if busy { ui.spinner(); ui.label("检查中…"); }
+            if updating { ui.spinner(); ui.label(RichText::new(&self.update.update_msg).size(SIZE_SMALL)); }
+        });
+        if updating || (self.update.update_progress > 0.0 && self.update.update_progress < 1.0) {
+            let frac = if self.update.update_progress.is_finite() { self.update.update_progress.clamp(0.0, 1.0) } else { 0.0 };
+            ui.add_space(4.0);
+            ui.add(egui::ProgressBar::new(frac).desired_width(420.0).desired_height(16.0).animate(updating).text(format!("{:.0}%", frac * 100.0)));
+            if !self.update.update_msg.is_empty() {
+                ui.label(RichText::new(&self.update.update_msg).size(SIZE_SMALL).color(p.text2));
+            }
+        }
+        if !has_api {
+            ui.label(RichText::new("未登录 SHJ：请先登录后再点「检查更新」").color(p.warn));
+        }
+        if !self.update.latest.is_empty() && !has_newer {
+            let same = self.update.latest.trim() == LOCAL_VERSION.trim();
+            if !same && is_newer(LOCAL_VERSION, &self.update.latest) {
+                ui.label(RichText::new("注意：服务端发布的版本号比本机低 —— 请在观星台「客户端更新」上传不低于本机版本的 findany 更新包。").size(SIZE_SMALL).color(p.warn));
+            }
+        }
+        if check {
+            if let Some(a) = self.update_api() { self.update.auto_tried = true; self.update.spawn_check(a); }
+        }
+        if do_update {
+            if let Some(a) = self.update_api() { self.update.spawn_update(a); }
+        }
+        if do_install {
+            if let Err(e) = self.update.start_installer() { self.update.err = e; }
+        }
+        if open_site {
+            let url = latest_json.trim_end_matches('/').to_string();
+            let url = url.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or(url);
+            ui.ctx().open_url(egui::OpenUrl::new_tab(&url));
+        }
+        if !self.update.update_msg.is_empty() && !updating && staged == false {
+            ui.add_space(6.0);
+            ui.label(RichText::new(format!("● {}", self.update.update_msg)).size(SIZE_SMALL).color(p.ok));
+        }
+        if !self.update.notes.is_empty() {
+            ui.add_space(6.0);
+            ui.label(RichText::new("更新说明").strong());
+            ui.label(&self.update.notes);
+        }
+        if !self.update.err.is_empty() {
+            ui.add_space(6.0);
+            ui.label(RichText::new(format!("✖ {}", self.update.err)).color(p.err));
+        }
+        ui.add_space(8.0);
+        ui.label(RichText::new("说明：观星台「客户端更新」上传并发布 findany 新版本后，本页/启动登录后自动检查到新版本；点「立即更新」显示下载进度条，自动完成 SHA-256 校验、解压暂存，并由独立更新器自动备份旧文件、替换并重启（失败自动回滚，保留 findany.toml、logs、out、update_prefs.json 等本机数据）。").size(SIZE_SMALL).color(p.text2));
     }
 
     fn log_window(&mut self, ctx: &egui::Context, p: &Palette) {
@@ -3479,6 +3724,7 @@ fn log_type_combo(ui: &mut egui::Ui, p: &Palette, cur: &mut String) {
                     ("e-autotest", LogType::Eautotest.as_str()),
                     ("海格旧测试2", LogType::HegAutotest2.as_str()),
                     ("海格旧测试3", LogType::HegAutotest3.as_str()),
+                    ("视源测试3", LogType::FactoryAutoTestVer3.as_str()),
                 ] {
                     ui.selectable_value(cur, val.to_string(), label);
                 }
@@ -3853,7 +4099,6 @@ fn run_retry_job(
 ) -> anyhow::Result<String> {
     use crate::core::logfilter::retry;
     use crate::core::logfilter::uploader::{UploadProfile, ST_CONFLICT, ST_DRY_RUN, ST_EXISTS, ST_FAIL, ST_OK};
-    let profile: UploadProfile = profiles.first().cloned().unwrap_or_default();
     let mut files_ok = 0usize;
     let mut files_fail: Vec<String> = Vec::new();
     let mut files_no_target = 0usize;
@@ -3874,31 +4119,28 @@ fn run_retry_job(
                 continue;
             }
         };
-        // 口径与界面重传一致：只看「判型 OA3 + 数据完整」，不看上次回传状态
-        let (targets, skipped_rows) = retry::retry_targets(&profile, &sheet);
-        if targets.is_empty() && skipped_rows.is_empty() {
+        // 2026-12-30：只重传失败/未回传/dry-run 的行；已过站、已存在记录（幂等重放/重复过站黄色放行）等成功行跳过、原表不写回。
+        // 逐行按目标判断接收类型（SHJ=自动识别全部已识别判型；视源只接收 etest(OA3)）——与 engine 共用 target_accepts_type。
+        let (targets, skipped_rows) = retry::retry_plan(profiles, &sheet);
+        let target_map: std::collections::HashMap<u32, Vec<usize>> = targets.iter().cloned().collect();
+        let pending_skipped: Vec<(u32, String)> = skipped_rows.iter().filter(|(_, w)| !w.contains("上次已上传")).cloned().collect();
+        if targets.is_empty() {
             files_no_target += 1;
+            total_skipped += pending_skipped.len();
             continue;
         }
         total_targets += targets.len();
-        total_skipped += skipped_rows.len();
-        // 不满足条件的先落表：跳过 + 原因
-        let mut updates: Vec<(u32, serde_json::Map<String, serde_json::Value>)> = skipped_rows
-            .iter()
-            .map(|(r, why)| {
-                let mut m = serde_json::Map::new();
-                m.insert("upload_state".into(), Value::String(retry::ST_SKIP.into()));
-                m.insert("upload_error".into(), Value::String(format!("跳过（{why}）")));
-                m.insert("_status".into(), Value::String(retry::ST_SKIP.into()));
-                (*r, m)
-            })
-            .collect();
-        for row in sheet.rows.iter().filter(|r| targets.contains(&r.excel_row)) {
+        total_skipped += pending_skipped.len();
+        // 只写回真正回传过的行；跳过的行（已上传/字段不全/不适用）不动原表
+        let mut updates: Vec<(u32, serde_json::Map<String, serde_json::Value>)> = Vec::new();
+        for row in sheet.rows.iter() {
+            let Some(eligible) = target_map.get(&row.excel_row) else { continue };
             // 多选目标：同一台依次发给每个目标，任一失败即整体失败
             let mut merged: Option<serde_json::Map<String, serde_json::Value>> = None;
             let mut statuses: Vec<String> = Vec::new();
             let mut errs: Vec<String> = Vec::new();
-            for p in profiles {
+            for &pi in eligible {
+                let p = &profiles[pi];
                 let f = retry::retry_one(p, row, dry_run, &|_, _| {});
                 let st = f.get("_status").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 if st != ST_OK && st != ST_DRY_RUN && st != ST_CONFLICT && st != ST_EXISTS && st != retry::ST_SKIP {
@@ -3952,7 +4194,7 @@ fn run_retry_job(
 
     if total_targets == 0 && files_fail.is_empty() {
         return Ok(format!(
-            "扫描了 {} 个 filter_result.xlsx：没有「判型 OA3 且数据完整」的行可回传（跳过 {total_skipped} 台）",
+            "扫描了 {} 个 filter_result.xlsx：没有「目标接收且数据完整」的行可回传（跳过 {total_skipped} 台）",
             paths.len()
         ));
     }
@@ -3961,7 +4203,7 @@ fn run_retry_job(
         files_ok,
         total_targets,
         if dry > 0 { format!(" / dry-run {dry}") } else { String::new() },
-        if total_skipped > 0 { format!("，跳过 {total_skipped} 台（非 OA3 或字段不全）") } else { String::new() },
+        if total_skipped > 0 { format!("，跳过 {total_skipped} 台（不适用或字段不全）") } else { String::new() },
         if files_no_target > 0 { format!("；{files_no_target} 个文件无需重传") } else { String::new() },
         if files_fail.is_empty() {
             String::new()
@@ -4272,11 +4514,12 @@ fn retry_table(ui: &mut egui::Ui, p: &Palette, rows: &[Map<String, Value>], foll
 #[allow(clippy::type_complexity)]
 fn filter_table(ui: &mut egui::Ui, p: &Palette, items: &[Map<String, Value>], follow: bool, scroll_id: &str, rows_changed: bool) -> (f32, f32, f32, f32) {
     // (表头, 取值键, 初始列宽)；渲染全部走 rows_table（与通用扫描同一份实现）
-    const COLS: [(&str, &str, f32); 15] = [
+    const COLS: [(&str, &str, f32); 16] = [
         ("序号", "idx", 52.0),
         ("文件", "log_file", 260.0),
         ("判型", "detected_type", 110.0),
-        ("SN", "sn", 220.0),
+        ("SN", "sn", 420.0),
+        ("批次号", "mo_lot_no", 250.0),
         ("ProductKeyID", "product_key_id", 150.0),
         ("Hash长度", "hardware_hash_len", 86.0),
         ("Baseboard", "baseboard_product", 130.0),
@@ -4289,7 +4532,16 @@ fn filter_table(ui: &mut egui::Ui, p: &Palette, items: &[Map<String, Value>], fo
         ("回传错误", "upload_error", 240.0),
         ("回传明细", "upload_detail", 260.0),
     ];
-    let layout: Vec<(&str, f32, f32)> = layout_of(&COLS);
+    let mut layout: Vec<(&str, f32, f32)> = layout_of(&COLS);
+    // SN / 批次号不省略、不压缩：给足初始宽与最小宽（超宽时表格外层横向滚动查看完整内容）
+    if let Some(c) = layout.iter_mut().find(|(h, _, _)| *h == "SN") {
+        c.1 = 420.0;
+        c.2 = 380.0;
+    }
+    if let Some(c) = layout.iter_mut().find(|(h, _, _)| *h == "批次号") {
+        c.1 = 250.0;
+        c.2 = 220.0;
+    }
     // 鼠标悬浮单元格时显示回传明细（服务器返回的 record_id / log_status / message 等）
     let hover_detail = |i: usize, _c: usize| sval(&items[i], "upload_detail");
     rows_table(ui, p, &layout, items.len(), follow, scroll_id, rows_changed, None, Some(&hover_detail), &|i, c, p| {
@@ -4313,7 +4565,9 @@ fn filter_table(ui: &mut egui::Ui, p: &Palette, items: &[Map<String, Value>], fo
             },
             _ => p.text,
         };
-        (truncate(&v, 64), color)
+        // SN / 批次号必须完整显示：不做字符截断（列宽已给足，外层 ScrollArea 可横向滚动）
+        let shown = if matches!(key, "sn" | "mo_lot_no") { v } else { truncate(&v, 64) };
+        (shown, color)
     })
 }
 
@@ -4413,15 +4667,29 @@ impl eframe::App for FindanyApp {
         crate::core::app_dir::mark_ui_thread();
         self.poll_job();
         self.poll_login();
+        // 客户端自动更新：轮询检查/下载结果、启动登录后首检、下载完自动安装并重启（运行中则延迟到任务结束）
+        let upd_api = self.update_api();
+        let allow_install = !self.running() && !self.starting;
+        self.update.tick(upd_api, allow_install);
+        if self.update.close_now {
+            self.update.close_now = false;
+            self.flush_logs();
+            std::thread::sleep(Duration::from_millis(80));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if self.update.is_active() {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
         // 勾了「保存密码，下次自动登录」：启动时自动登一次（失败就停在主界面，可手动登录）
         if !self.auto_login_tried {
             self.auto_login_tried = true;
-            let ready = self.cfg.remember_password
+            // --gui 命令行模式即使没勾「记住密码」也用本次传入的账号口令自动登录一次（仅内存，不写回）
+            let ready = (self.cfg.remember_password || self.auto_mode)
                 && !self.cfg.shj_base_url.trim().is_empty()
                 && !self.cfg.shj_username.trim().is_empty()
                 && !self.cfg.shj_password.is_empty();
             if ready && self.shj_session.is_none() && self.login_rx.is_none() {
-                self.push_log("info", "记住口令：启动自动登录 SHJ…");
+                self.push_log("info", if self.auto_mode { "自动登录 SHJ（--gui 自动执行）…" } else { "记住口令：启动自动登录 SHJ…" });
                 self.start_shj_login();
             }
         }
@@ -4477,24 +4745,33 @@ impl eframe::App for FindanyApp {
         self.log_window(&ctx, &p);
         self.countdown_window(&ctx, &p);
         self.resume_window(&ctx, &p);
+        self.update_prompt_window(&ctx, &p);
 
-        // 自开始 / 自动化：首帧触发一次
-        if (self.cfg.auto_start || self.auto_mode) && !self.running() && self.logs.len() <= 1 {
-            self.push_log("info", if self.auto_mode { "自动化模式：启动即开跑（TOML）" } else { "run.auto_start=true，自动开跑" });
-            if self.mode == WorkMode::Scan {
-                self.start_scan();
-            } else if self.mode == WorkMode::Retry {
-                // 自动运行也要能跑「历史结果重传」——以前这里只有 scan/filter 两档，
-                // 配了 work_mode=retry 的机器一开启自动运行就跑成了日志筛选（把输出目录当日志目录扫）
-                self.start_retry();
-            } else if self.mode == WorkMode::SnQuery {
-                // 同理：配了 work_mode=snquery 的机器必须真的去查平台，不能回落成日志筛选
-                self.start_snquery();
-            } else if self.mode == WorkMode::Parse {
-                self.start_filter(false);
+        // 自开始 / 自动化：只触发一次；需要 SHJ 登录时先等后台自动登录完成（--gui 命令行带 --uname/--passwd 会自动登录）
+        if (self.cfg.auto_start || self.auto_mode) && !self.auto_started && !self.running() && !self.starting {
+            let needs_shj_login = matches!(self.mode, WorkMode::Upload | WorkMode::Retry | WorkMode::SnQuery)
+                && self.cfg.upload_target_list().iter().any(|t| t == "shj");
+            if needs_shj_login && self.shj_token().is_none() && self.login_rx.is_some() {
+                // 后台自动登录进行中：本帧先不启动任务，等 poll_login 拿到 token 后下一帧自动开跑
             } else {
-                // 数据回传档：解析 .log 后逐台回传（--auto / auto_start 也要真的回传）
-                self.start_filter(true);
+                self.auto_started = true;
+                // --gui 自动执行：确保当前就是主（测试）界面，实时显示进度/日志/结果表，而不是停在配置页
+                if self.auto_mode {
+                    self.view = View::Main;
+                }
+                self.push_log("info", if self.auto_mode { "自动化模式：启动即开跑" } else { "run.auto_start=true，自动开跑" });
+                if self.mode == WorkMode::Scan {
+                    self.start_scan();
+                } else if self.mode == WorkMode::Retry {
+                    self.start_retry();
+                } else if self.mode == WorkMode::SnQuery {
+                    self.start_snquery();
+                } else if self.mode == WorkMode::Parse {
+                    self.start_filter(false);
+                } else {
+                    // 数据回传档：解析 .log 后逐台回传（--auto/--gui / auto_start 也要真的回传）
+                    self.start_filter(true);
+                }
             }
         }
         // 倒计时归零：关窗退出

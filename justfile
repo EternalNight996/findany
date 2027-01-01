@@ -35,7 +35,7 @@ toml_template := '''
 
 [filter]
 root_dir = ""                  # 方案一：SN 检索根目录；必填
-log_type = "auto"              # auto | etest(OA3) | etest | e-autotest | 海格旧测试2 | 海格旧测试3
+log_type = "auto"              # auto | etest(OA3) | etest | e-autotest | 海格旧测试2 | 海格旧测试3 | 视源测试3
 recursive = true
 ui_refresh_ms = 200            # 界面实时渲染间隔(ms)：每满这么久推一批给表格；0=只在结束时出结果
 name_filter = ""                # 文件名包含（子串，不分大小写）：空=不过滤（只挑名字带某段的文件）
@@ -43,37 +43,40 @@ mem_limit_mb = 0               # 内存上限(MB)：超过就主动安全停止�
 threads = 8                    # 并发线程 1~64：服务器上跑就调小（1~4），别抢生产任务
 throttle_ms = 0                # 每批之间的休眠(ms, 0~5000)：给 CPU/磁盘/网络盘让路，服务器上建议 20~200
 max_files = 0                  # 最多处理多少个文件(0=不限)：防目录跑飞
-cache_capacity_rows = 5000      # 行缓存容量(0=不限)：超过立即淘汰最旧，UI「加载更多」可拉回
+cache_capacity_rows = 100000    # 行缓存容量(0=不限，上限100000)：大批量首选；超过会淘汰最旧（不参与回传/导出）
+batch_dirs = true              # 根目录下多个一级子目录时按子目录分批（每批单独产物/回传，内存只跟单批有关）
 
 [run]
 auto_start = false             # 改 true：启动即自动「检测→回传→倒计时关」
 countdown_sec = 3              # 完成后倒计时，归零自动关程序
-auto_close = true
-process_priority = "normal"     # normal | below_normal | idle：服务器上建议 below_normal 或 idle（仅 Windows 生效）
-work_mode = "parse"             # 上次用的工作模式：scan 通用扫描 | parse 日志解析 | upload 数据回传
+auto_close = false
+process_priority = "below_normal"  # normal | below_normal | idle：服务器上用 below_normal（不抢生产资源，仅 Windows 生效）
+work_mode = "upload"            # 上次用的工作模式：scan 通用扫描 | parse 日志解析 | upload 数据回传
                                 # | retry 历史结果重传 | snquery SHJ 在线查询（按 SN 直查测试结果）
                                 # 启动时直接进这个模式的界面（点保存配置时自动写回）
 
 [upload]
 enabled = true
-target = "shj"                 # 回传目标：intunehelper 视源客户服务器 | shj SHJ服务器（OA3 过站）
-operator = ""                  # 操作员（shj 目标：日志里没有 worker_no 时用）
-lot_no = ""                    # 批次号（shj 目标：日志里没有 mo_lot_no 时用）
-station_name = "OA3"           # SHJ 工站名：OA3 回传固定工站 OA3（清空=取日志「工位任务」如 FFT/IFT/OA3；填了强制用它，必须命中平台工站映射）
-station_code = "SHJ001"        # SHJ 工站码：OA3→SHJ001，必须与平台「工站 → MES 连接映射」一致（清空=不上报）
-dry_run = true                 # 先 true 演练（只组包不打网），无误后改 false
-types = ["etest(OA3)"]         # 参与回传的判型
-cli_path = ""                  # 空=程序目录下 intunehelper_cli.exe
-secret_key = ""                # 正式回传必填；本文件勿提交仓库
-args = "upload --stdin --secret-key ~secret_key~"
+target = "shj"                 # 回传目标（显式选择，可多选）：""=未选校验拦 | "intunehelper" 视源客户服务器 | "shj" SHJ服务器 | "intunehelper,shj"
+                               # 视源客户服务器固定只接收 etest(OA3) 类型；SHJ 按下面 types 选择
+operator = ""                  # 操作员（SHJ 专属：日志里没有 worker_no 时用）
+lot_no = ""                    # 批次号（SHJ 专属：日志里没有 mo_lot_no 时用）
+station_name = ""               # SHJ 工站名：留空=自动（OA3 判型→OA3；其它取日志工位任务/文件名前缀；填了强制用它）
+station_code = ""               # SHJ 工站码：留空=不上报（平台不核对）；填了必须与平台「工站 → MES 连接映射」一致
+dry_run = false                # 生产回传；首次试跑可改 true 演练（只组包不打网），确认无误再改回 false
+types = ["auto"]                # SHJ 回传类型固定=自动识别全部已识别类型（etest(OA3)/etest/e-autotest/海格旧测试2/3/视源测试3）；只保留这一个选项，旧配置手选值加载时归一为 auto
+cli_path = ""                  # 视源专属：空=程序目录下 intunehelper_cli.exe（SHJ 永远用内置 shj-oa3-upload.exe）
+intune_secret_key = ""         # 视源客户服务器 SecretKey（正式回传必填；本文件可不存：findany --auto 可用环境变量 INTUNE_SECRET_KEY，环境优先；CLI 参数 --secret-key 优先）
+shj_secret_key = ""            # SHJ 凭证覆盖（token / 用户:口令；普通留空用 [shj] 登录态；findany --auto 可用环境变量 SHJ_UPLOAD_SECRET；写入本文件勿提交仓库）
+args = "upload --stdin --secret-key ~secret_key~"   # 视源专属参数模板
 timeout_sec = 60
 max_retries = 3
 
 # SHJ 观星台在线查询（「SN 在线直查」模式用；五个模式共用这一段）
 [shj]
-base_url = "http://127.0.0.1:18081"   # 服务端地址：只支持 http://（厂内局域网直连/反代地址）
-username = ""                   # 登录账号：SHJ 账号或 MES 账号（认证方式 auto 时自动选入口）
-password = ""                   # 登录口令；本文件勿提交仓库
+base_url = "https://api.heg-shj.com"   # SHJ 服务端新域名（支持 http:// 与 https://）；findany --auto 可用 --base 或环境变量 SHJ_BASE 覆盖
+username = ""                   # 登录账号：SHJ 账号或 MES 账号（认证方式 auto 时自动选入口）；findany --auto 可用环境变量 SHJ_USERNAME 覆盖（配置可不存账号）
+password = ""                   # 登录口令；本文件勿提交仓库；findany --auto 可用环境变量 SHJ_PASSWORD 覆盖（配置可不存口令）
 auth_mode = "auto"              # auto 按账号类型自动选 | shj 平台本地账号 | mes 客户 MES 账号
 remember_password = true        # true = 保存口令并在下次启动时自动登录；false = 口令不落盘、每次手动登录
 sn_list = ""                    # 检索词：SN / 批次号 / 工单号（一行一个；逗号/分号也可；支持 * 通配）
@@ -144,6 +147,10 @@ gen-toml:
 pack-resources dest: gen-toml
     @$d = '{{dest}}'; New-Item -ItemType Directory -Force -Path $d | Out-Null; foreach ($f in @('README.md','LICENSE')) { if (Test-Path $f) { Copy-Item $f $d -Force; Write-Host ('  + ' + $f) } }; Copy-Item 'target/packaging/findany.toml' $d -Force; Write-Host '  + findany.toml'; if (Test-Path '{{cli_exe}}') { Copy-Item '{{cli_exe}}' $d -Force; Write-Host '  + intunehelper_cli.exe' } else { Write-Host '  [提示] 未找到 {{cli_exe}},分发包含回传功能时需自行放入' }; if (Test-Path 'assets') { Copy-Item 'assets' $d -Recurse -Force; Write-Host '  + assets/(含 icon.png 供运行时窗口图标兜底)' }
 
+# 复制 Windows VC++ 运行时到程序根目录（与 exe 同级；packaging/vcruntime 下为固定版本，默认随包分发）
+[private]
+pack-vcruntime dest:
+    @$d = '{{dest}}'; foreach ($f in @('VCRUNTIME140.dll','vcruntime140_1.dll')) { $s = Join-Path 'packaging/vcruntime' $f; if (Test-Path $s) { Copy-Item $s $d -Force; Write-Host ('  + ' + $f) } else { Write-Host ('  [提示] 未找到运行时 ' + $f + '（应在 packaging/vcruntime/）') } }
 # 生成 deb 打包资源:启动器 + 桌面入口(骨架照 etest;WriteAllText 用 UTF-8 无 BOM)
 # 说明:这行写成单行(不用 just 的 \ 续行),避免 just 报「recipe line has extra leading whitespace」
 [private]
@@ -283,7 +290,7 @@ parity-release: ensure-fixtures parity-init build-win
 # 打 Windows 包:dist/findany-v<版本>.zip(程序 + findany.toml 模板 + 文档)
 [group('3 打包')]
 dist: build-win
-    @$v = (just version | Select-Object -Last 1).Trim(); $d = '{{dist_dir}}/findany-v' + $v; if (Test-Path $d) { Remove-Item -Recurse -Force $d }; New-Item -ItemType Directory -Force -Path ($d + '/windows') | Out-Null; Copy-Item {{win_exe}} ($d + '/windows/'); just pack-resources ($d + '/windows'); if (Test-Path 'mesa') { $md = $d + '/windows/mesa'; New-Item -ItemType Directory -Force -Path $md | Out-Null; Copy-Item 'mesa/*.dll' $md -Force; Write-Host ('  + windows/mesa/ (软件 OpenGL 兜底: ' + (Get-ChildItem $md -Filter '*.dll').Count + ' 个 dll)') } else { Write-Host '  [提示] 无 mesa/:不含软件 OpenGL 兜底(服务器/RDP 上可能起不来界面)' }; $zip = '{{dist_dir}}/findany-v' + $v + '.zip'; if (Test-Path $zip) { Remove-Item -Force $zip }; Compress-Archive -Path $d -DestinationPath $zip; Write-Host ('打包完成: ' + (Resolve-Path $zip).Path)
+    @$v = (just version | Select-Object -Last 1).Trim(); $d = '{{dist_dir}}/findany-v' + $v; if (Test-Path $d) { Remove-Item -Recurse -Force $d }; New-Item -ItemType Directory -Force -Path ($d + '/windows') | Out-Null; Copy-Item {{win_exe}} ($d + '/windows/'); just pack-resources ($d + '/windows'); just pack-vcruntime ($d + '/windows'); if (Test-Path 'mesa') { $md = $d + '/windows/mesa'; New-Item -ItemType Directory -Force -Path $md | Out-Null; Copy-Item 'mesa/*.dll' $md -Force; Write-Host ('  + windows/mesa/ (软件 OpenGL 兜底: ' + (Get-ChildItem $md -Filter '*.dll').Count + ' 个 dll)') } else { Write-Host '  [提示] 无 mesa/:不含软件 OpenGL 兜底(服务器/RDP 上可能起不来界面)' }; $zip = '{{dist_dir}}/findany-v' + $v + '.zip'; if (Test-Path $zip) { Remove-Item -Force $zip }; Compress-Archive -Path $d -DestinationPath $zip; Write-Host ('打包完成: ' + (Resolve-Path $zip).Path)
 
 # 打 Linux 包:dist/findany-v<版本>-linux.tar.gz(需在 Linux 上先 just build-linux)
 [group('3 打包')]
